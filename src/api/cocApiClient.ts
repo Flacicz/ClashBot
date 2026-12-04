@@ -9,6 +9,7 @@ import {
     parseRetryAfterSeconds,
 } from './errors.js';
 import {
+    DEFAULT_RAID_SEASONS_LIMIT,
     type ClashOfClansApi,
     type CompleteClanData,
     type CompleteClanwarData,
@@ -23,6 +24,7 @@ import {
     parseCurrentWarResponse,
     parseCwlLeagueGroupResponse,
     parseCwlWarResponse,
+    parseRaidSeasonsListResponse,
     parseRaidSeasonsResponse,
 } from './schemas.js';
 
@@ -291,6 +293,32 @@ export class CocApiClient implements ClashOfClansApi {
         }
 
         return parseRaidSeasonsResponse(parsed, clanTag, endpoint);
+    }
+
+    async getCompleteRaidSeasons(
+        clanTag: string,
+        signal?: AbortSignal,
+        limit: number = DEFAULT_RAID_SEASONS_LIMIT,
+    ): Promise<CompleteRaidData[]> {
+        if (!Number.isInteger(limit) || limit <= 0) {
+            throw new RangeError(
+                `[CocApiClient] Raid seasons limit must be a positive integer, got ${String(limit)}`,
+            );
+        }
+
+        const endpoint = `/clans/${encodeClanTag(clanTag)}/capitalraidseasons?limit=${String(limit)}`;
+        let parsed: unknown;
+
+        try {
+            parsed = await this.fetchJson(endpoint, signal);
+        } catch (error: unknown) {
+            if (isCocApiError(error) && error.kind === 'not_found') {
+                return [];
+            }
+            throw error;
+        }
+
+        return parseRaidSeasonsListResponse(parsed, clanTag, endpoint);
     }
 
     async getCompleteClanwarData(

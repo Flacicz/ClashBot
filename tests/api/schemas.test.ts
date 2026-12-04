@@ -6,6 +6,7 @@ import {
     parseCurrentWarResponse,
     parseCwlLeagueGroupResponse,
     parseCwlWarResponse,
+    parseRaidSeasonsListResponse,
     parseRaidSeasonsResponse,
 } from '../../src/api/schemas.js';
 
@@ -859,6 +860,133 @@ describe('CoC API zod schemas and domain mappers', () => {
                 expect((caught as CocApiError).kind).toBe('invalid_schema');
                 expect((caught as CocApiError).retryable).toBe(false);
             }
+        });
+    });
+
+    describe('parseRaidSeasonsListResponse', () => {
+        it('parses multiple raid seasons in order and skips scheduled items', () => {
+            const payload = {
+                items: [
+                    {
+                        state: 'scheduled',
+                    },
+                    {
+                        state: 'ongoing',
+                        startTime: '20260821T070000.000Z',
+                        endTime: '20260824T070000.000Z',
+                        capitalTotalLoot: 50000,
+                        raidsCompleted: 2,
+                        totalAttacks: 12,
+                        enemyDistrictsDestroyed: 4,
+                        offensiveReward: 400,
+                        defensiveReward: 100,
+                        members: [
+                            {
+                                tag: '#P1',
+                                name: 'Alice',
+                                attacks: 6,
+                                bonusAttackLimit: 1,
+                                capitalResourcesLooted: 25000,
+                            },
+                        ],
+                    },
+                    {
+                        state: 'ended',
+                        startTime: '20260814T070000.000Z',
+                        endTime: '20260817T070000.000Z',
+                        capitalTotalLoot: 120000,
+                        raidsCompleted: 5,
+                        totalAttacks: 30,
+                        enemyDistrictsDestroyed: 15,
+                        offensiveReward: 1000,
+                        defensiveReward: 250,
+                        members: [
+                            {
+                                tag: '#P2',
+                                name: 'Bob',
+                                attacks: 5,
+                                bonusAttackLimit: 0,
+                                capitalResourcesLooted: 18000,
+                            },
+                        ],
+                    },
+                ],
+            };
+
+            const seasons = parseRaidSeasonsListResponse(
+                payload,
+                '#CLAN',
+                '/clans/%23CLAN/capitalraidseasons?limit=4',
+            );
+
+            expect(seasons).toHaveLength(2);
+            expect(seasons[0]?.clanRaid).toMatchObject({
+                clanTag: '#CLAN',
+                state: 'ongoing',
+                totalLoot: 50000,
+            });
+            expect(seasons[0]?.playerRaidSnapshots).toEqual([
+                {
+                    playerTag: '#P1',
+                    playerName: 'Alice',
+                    attacksCount: 6,
+                    bonusAttack: 1,
+                    totalLoot: 25000,
+                },
+            ]);
+            expect(seasons[1]?.clanRaid).toMatchObject({
+                clanTag: '#CLAN',
+                state: 'ended',
+                totalLoot: 120000,
+            });
+            expect(seasons[1]?.playerRaidSnapshots).toEqual([
+                {
+                    playerTag: '#P2',
+                    playerName: 'Bob',
+                    attacksCount: 5,
+                    bonusAttack: 0,
+                    totalLoot: 18000,
+                },
+            ]);
+        });
+
+        it('returns empty array on empty items or only scheduled seasons and rejects missing members in any season', () => {
+            expect(
+                parseRaidSeasonsListResponse(
+                    { items: [] },
+                    '#CLAN',
+                    '/clans/%23CLAN/capitalraidseasons?limit=4',
+                ),
+            ).toEqual([]);
+            expect(
+                parseRaidSeasonsListResponse(
+                    { items: [{ state: 'scheduled' }] },
+                    '#CLAN',
+                    '/clans/%23CLAN/capitalraidseasons?limit=4',
+                ),
+            ).toEqual([]);
+
+            expect(() =>
+                parseRaidSeasonsListResponse(
+                    {
+                        items: [
+                            {
+                                state: 'ended',
+                                startTime: '20260821T070000.000Z',
+                                endTime: '20260824T070000.000Z',
+                                members: [],
+                            },
+                            {
+                                state: 'ended',
+                                startTime: '20260814T070000.000Z',
+                                endTime: '20260817T070000.000Z',
+                            },
+                        ],
+                    },
+                    '#CLAN',
+                    '/clans/%23CLAN/capitalraidseasons?limit=4',
+                ),
+            ).toThrow(CocApiError);
         });
     });
 

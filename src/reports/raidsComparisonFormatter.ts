@@ -12,13 +12,29 @@ import { escapeHtml, formatUnixToDate, removeTrailingNewlines } from '../common/
 import type { RaidsEndedEvent } from '../events/applicationEvents.js';
 import type { RaidComparisonStats, RaidReference } from '../models/raid.js';
 import { DEFAULT_TIMEZONE_OFFSET_HOURS } from '../models/subscription.js';
+import {
+    formatRaidCoverageGapNote,
+    type AnalyticsTimeWindow,
+    type SyncOutageCoverageReader,
+} from './coverageGapNote.js';
 import { formatFixedHalfToEven } from './numberFormat.js';
 import type { ClanNameReader } from './playerJoinedFormatter.js';
 
 export interface RaidComparisonReader {
     getRaidComparisonStats(reference: RaidReference): RaidComparisonStats;
     getPreviousRaids(currentRaid: RaidReference, limit: number): RaidReference[];
+    countSkippedIncompleteRaids?(
+        currentRaid: RaidReference,
+        limit: number,
+        nowEpochSeconds?: number,
+    ): number;
+    getRaidAnalyticsWindowBounds?(
+        currentRaid: RaidReference,
+        limit: number,
+    ): AnalyticsTimeWindow | null;
 }
+
+const RAID_SERVICE_NAME = 'RaidService';
 
 const PREVIOUS_RAIDS_FOR_REPORT = 3;
 const ACTIVITY_RATE_SIGNIFICANCE_THRESHOLD =
@@ -584,10 +600,18 @@ export class RaidsComparisonFormatter {
 
     readonly #clansRepo: ClanNameReader;
     readonly #raidRepo: RaidComparisonReader;
+    readonly #syncOutageRepo?: SyncOutageCoverageReader;
 
-    constructor(clansRepo: ClanNameReader, raidRepo: RaidComparisonReader) {
+    constructor(
+        clansRepo: ClanNameReader,
+        raidRepo: RaidComparisonReader,
+        syncOutageRepo?: SyncOutageCoverageReader,
+    ) {
         this.#clansRepo = clansRepo;
         this.#raidRepo = raidRepo;
+        if (syncOutageRepo !== undefined) {
+            this.#syncOutageRepo = syncOutageRepo;
+        }
     }
 
     format(
@@ -600,14 +624,43 @@ export class RaidsComparisonFormatter {
             PREVIOUS_RAIDS_FOR_REPORT,
         );
 
+        if (previousRaidReferences.length === 0) {
+            return '';
+        }
+
         const previousRaidStats = previousRaidReferences.map((reference) =>
             this.#raidRepo.getRaidComparisonStats(reference),
         );
+
+        const skippedIncompleteCount =
+            this.#raidRepo.countSkippedIncompleteRaids?.(
+                event.raidReference,
+                PREVIOUS_RAIDS_FOR_REPORT,
+            ) ?? 0;
+
+        let overlappingOutagesCount = 0;
+        if (this.#syncOutageRepo !== undefined) {
+            const windowBounds = this.#raidRepo.getRaidAnalyticsWindowBounds?.(
+                event.raidReference,
+                PREVIOUS_RAIDS_FOR_REPORT,
+            );
+            if (windowBounds !== undefined && windowBounds !== null) {
+                overlappingOutagesCount = this.#syncOutageRepo.countOverlappingOutages(
+                    event.clanTag,
+                    RAID_SERVICE_NAME,
+                    windowBounds.periodStart,
+                    windowBounds.periodEnd,
+                );
+            }
+        }
 
         const reportData: RaidComparisonData = {
             ...buildRaidComparisonData(currentRaidStats, previousRaidStats),
             clanTag: event.clanTag,
             clanName: this.#clansRepo.getClanNameByTag(event.clanTag),
+            ...(skippedIncompleteCount > 0 || overlappingOutagesCount > 0
+                ? { coverageGap: { skippedIncompleteCount, overlappingOutagesCount } }
+                : {}),
         };
 
         return RaidsComparisonFormatter.buildReport(reportData, timezoneOffsetHours);
@@ -626,6 +679,10 @@ export class RaidsComparisonFormatter {
 
         let report = '';
         report += formatHeader(reportData, previousRaid, timezoneOffsetHours);
+        const coverageGapNote = formatRaidCoverageGapNote(reportData.coverageGap);
+        if (coverageGapNote.length > 0) {
+            report += `${coverageGapNote}\n\n`;
+        }
         report += formatPreviousRaidComparison(previousRaid, currentRaid);
         report += formatHistoricalComparison(reportData);
         report += formatPerformanceComparison(reportData);

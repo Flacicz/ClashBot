@@ -20,6 +20,7 @@ export {
 export {
     CLAN_SIDES,
     CwlWarRoundCache,
+    DEFAULT_RAID_SEASONS_LIMIT,
     WAR_TYPES,
     type CachedCwlWarRoundEntry,
     type Clan,
@@ -57,6 +58,7 @@ export {
     parseCurrentWarResponse,
     parseCwlLeagueGroupResponse,
     parseCwlWarResponse,
+    parseRaidSeasonsListResponse,
     parseRaidSeasonsResponse,
     raidMemberSchema,
     raidSeasonSchema,

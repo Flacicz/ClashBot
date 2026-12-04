@@ -22,7 +22,12 @@ export {
     type ClanwarLeagueApiClient,
 } from './clanwarLeagueService.js';
 export { CLANWAR_SERVICE_NAME, ClanwarService, type ClanwarApiClient } from './clanwarService.js';
-export { RAID_SERVICE_NAME, RaidService, type RaidApiClient } from './raidService.js';
+export {
+    RAID_ENDED_REPORT_FRESHNESS_WINDOW_SECONDS,
+    RAID_SERVICE_NAME,
+    RaidService,
+    type RaidApiClient,
+} from './raidService.js';
 export {
     DEFAULT_STARTED_REMINDER_GRACE_PERIOD_SECONDS,
     RAID_BASE_ATTACKS_PER_MEMBER,

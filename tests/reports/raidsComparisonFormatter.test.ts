@@ -873,4 +873,39 @@ describe('RaidsComparisonFormatter (golden parity)', () => {
             'ℹ️ Малая выборка: в истории меньше 3 завершённых рейдов (2 из 3), оценка предварительная.',
         );
     });
+
+    it('renders coverage gap notes for incomplete raids and overlapping sync outages without altering clean output', () => {
+        const base = makeFullComparisonData();
+        const cleanReport = RaidsComparisonFormatter.buildReport(base);
+        const zeroGapReport = RaidsComparisonFormatter.buildReport({
+            ...base,
+            coverageGap: { skippedIncompleteCount: 0, overlappingOutagesCount: 0 },
+        });
+        expect(zeroGapReport).toBe(cleanReport);
+        expect(cleanReport).not.toContain('Неполное покрытие истории');
+
+        const incompleteOnly = RaidsComparisonFormatter.buildReport({
+            ...base,
+            coverageGap: { skippedIncompleteCount: 1, overlappingOutagesCount: 0 },
+        });
+        expect(incompleteOnly).toContain(
+            'ℹ️ Неполное покрытие истории: в периоде пропущен 1 неполный рейд (исключён из расчёта).',
+        );
+
+        const outagesOnly = RaidsComparisonFormatter.buildReport({
+            ...base,
+            coverageGap: { skippedIncompleteCount: 0, overlappingOutagesCount: 5 },
+        });
+        expect(outagesOnly).toContain(
+            'ℹ️ Неполное покрытие истории: за период зафиксировано 5 сбоев синхронизации рейдов, часть рейдов могла не попасть в расчёт.',
+        );
+
+        const combined = RaidsComparisonFormatter.buildReport({
+            ...base,
+            coverageGap: { skippedIncompleteCount: 2, overlappingOutagesCount: 2 },
+        });
+        expect(combined).toContain(
+            'ℹ️ Неполное покрытие истории: в периоде пропущены 2 неполных рейда (исключены из расчёта); за период зафиксированы 2 сбоя синхронизации рейдов, часть рейдов могла не попасть в расчёт.',
+        );
+    });
 });

@@ -49,6 +49,7 @@ export interface ClosableCocApiClient extends Pick<
     | 'getCompleteClanwarData'
     | 'getCompleteClanwarsLeagueData'
     | 'getCompleteRaidData'
+    | 'getCompleteRaidSeasons'
 > {
     close(): Promise<void>;
 }
@@ -166,6 +167,7 @@ export async function createApplication(
             clanwarsLeagueRepo,
             raidRepo,
             subscriptionRepo,
+            syncOutageRepo,
             transactionManager: transactions,
             notificationWorker,
             logger,
@@ -234,6 +236,7 @@ export async function createApplication(
                 clanwarsLeagueRepo,
                 raidRepo,
                 subscriptionRepo,
+                syncOutageRepo,
                 domainEventsRepo,
                 notificationRepo,
                 transactionManager: transactions,

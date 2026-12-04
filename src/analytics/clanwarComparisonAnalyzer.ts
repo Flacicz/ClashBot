@@ -1,4 +1,5 @@
 import type { ClanwarOutcomeValue, ClanwarWarStats } from '../database/repos/clanwarRepo.js';
+import type { CoverageGapInfo } from './coverageGap.js';
 
 export interface ClanwarHistoricalAverages {
     readonly warsCount: number;
@@ -66,6 +67,7 @@ export interface ClanwarComparisonData {
     readonly performanceComparison: ClanwarPerformanceComparison | null;
     readonly recentWarResults: readonly ClanwarOutcomeValue[];
     readonly mirrorRuleEnabled?: boolean;
+    readonly coverageGap?: CoverageGapInfo;
 }
 
 const AVERAGE_WARS_COUNT = 3;

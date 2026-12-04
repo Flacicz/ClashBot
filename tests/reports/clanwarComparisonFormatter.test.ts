@@ -825,4 +825,64 @@ describe('ClanwarComparisonFormatter (golden parity)', () => {
             'ℹ️ Малая выборка: в истории меньше 3 завершённых КВ (2 из 3), оценка предварительная.',
         );
     });
+
+    it('renders coverage gap notes for incomplete wars and overlapping sync outages without altering clean output', () => {
+        const makeStats = (opponentTag: string, opponentName: string): ClanwarWarStats => ({
+            homeStars: 32,
+            opponentStars: 28,
+            homeDestruction: 86.0,
+            opponentDestruction: 78.0,
+            result: ClanwarOutcome.Victory,
+            maxAttacks: 30,
+            attacksUsed: 29,
+            teamSize: 15,
+            totalAttackStars: 72,
+            averageStarsPerAttack: 2.48,
+            averageDestructionPerAttack: 86.0,
+            disciplineStats: {
+                playersWithoutAttacks: 0,
+                playersWithOneAttack: 1,
+                firstAttacksNotOnMirror: 1,
+            },
+            homeClanTag: '#HOME',
+            homeClanName: 'Aurus',
+            opponentClanTag: opponentTag,
+            opponentClanName: opponentName,
+        });
+        const currentWar = makeStats('#OPP2', 'Rival2');
+        const prevWar = makeStats('#OPP1', 'Rival1');
+        const base = buildComparisonData(currentWar, [prevWar]);
+
+        const cleanReport = ClanwarComparisonFormatter.buildReport(base);
+        const zeroGapReport = ClanwarComparisonFormatter.buildReport({
+            ...base,
+            coverageGap: { skippedIncompleteCount: 0, overlappingOutagesCount: 0 },
+        });
+        expect(zeroGapReport).toBe(cleanReport);
+        expect(cleanReport).not.toContain('Неполное покрытие истории');
+
+        const incompleteOnly = ClanwarComparisonFormatter.buildReport({
+            ...base,
+            coverageGap: { skippedIncompleteCount: 1, overlappingOutagesCount: 0 },
+        });
+        expect(incompleteOnly).toContain(
+            'ℹ️ Неполное покрытие истории: в периоде пропущена 1 неполная КВ (исключена из расчёта).',
+        );
+
+        const outagesOnly = ClanwarComparisonFormatter.buildReport({
+            ...base,
+            coverageGap: { skippedIncompleteCount: 0, overlappingOutagesCount: 2 },
+        });
+        expect(outagesOnly).toContain(
+            'ℹ️ Неполное покрытие истории: за период зафиксированы 2 сбоя синхронизации КВ, часть войн могла не попасть в расчёт.',
+        );
+
+        const combined = ClanwarComparisonFormatter.buildReport({
+            ...base,
+            coverageGap: { skippedIncompleteCount: 5, overlappingOutagesCount: 1 },
+        });
+        expect(combined).toContain(
+            'ℹ️ Неполное покрытие истории: в периоде пропущено 5 неполных КВ (исключены из расчёта); за период зафиксирован 1 сбой синхронизации КВ, часть войн могла не попасть в расчёт.',
+        );
+    });
 });

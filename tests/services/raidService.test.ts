@@ -32,7 +32,12 @@ import {
     RAID_REMINDER_KINDS,
 } from '../../src/events/applicationEvents.js';
 import { NotificationService } from '../../src/notifications/index.js';
-import { RaidService, SECONDS_PER_HOUR, type RaidApiClient } from '../../src/services/index.js';
+import {
+    RAID_ENDED_REPORT_FRESHNESS_WINDOW_SECONDS,
+    RaidService,
+    SECONDS_PER_HOUR,
+    type RaidApiClient,
+} from '../../src/services/index.js';
 
 const REAL_MIGRATIONS_PATH = path.resolve(import.meta.dirname, '../../migrations');
 const CLAN_TAG = '#2PPLQ';
@@ -997,5 +1002,340 @@ describe('RaidService', () => {
         expect(tableRowCount(db, 'player_raid_snapshots')).toBe(0);
         expect(tableRowCount(db, 'players')).toBe(0);
         expect(tableRowCount(db, 'domain_events')).toBe(0);
+    });
+
+    it('recovers up to 4 raid seasons after downtime quietly for historical seasons and emits raids_ended only for fresh index=0', async () => {
+        const weekSeconds = 7 * 24 * SECONDS_PER_HOUR;
+        const season3Start = 1_700_000_000;
+        const season2Start = season3Start + weekSeconds;
+        const season1Start = season2Start + weekSeconds;
+        const season0Start = season1Start + weekSeconds;
+        const raidDuration = 72 * SECONDS_PER_HOUR;
+
+        const { db, clock, clansRepo, raidRepo, subscriptionRepo, domainEventsRepo } = setup(
+            season0Start + raidDuration + 2 * SECONDS_PER_HOUR,
+        );
+        const txManager = new TransactionManager(db);
+        const recorder = new DomainEventRecorder(
+            new DomainEventPayloadSerializer(),
+            subscriptionRepo,
+            domainEventsRepo,
+        );
+
+        clansRepo.insertMinimalClan(CLAN_TAG);
+        clansRepo.saveClan({
+            tag: CLAN_TAG,
+            name: 'Recovery Clan',
+            description: '',
+            locationId: 0,
+            locationName: '',
+            chatLanguageId: 0,
+            chatLanguage: '',
+            isFamilyFriendly: false,
+        });
+        clansRepo.savePlayers([
+            { tag: '#P1', name: 'Alpha', clanTag: CLAN_TAG },
+            { tag: '#P2', name: 'Bravo', clanTag: CLAN_TAG },
+        ]);
+        db.connection
+            .prepare(
+                'INSERT INTO clan_memberships (clan_tag, player_tag, joined_at, left_at) VALUES (?, ?, ?, NULL);',
+            )
+            .run(CLAN_TAG, '#P1', season3Start - 1_000);
+        db.connection
+            .prepare(
+                'INSERT INTO clan_memberships (clan_tag, player_tag, joined_at, left_at) VALUES (?, ?, ?, NULL);',
+            )
+            .run(CLAN_TAG, '#P2', season3Start - 1_000);
+
+        subscriptionRepo.saveTelegramChat(-1001, 0, 'Players');
+        subscriptionRepo.saveTelegramChat(5001, 0, 'Management');
+        subscriptionRepo.subscribeToChat(-1001, 0, CLAN_TAG, 'players');
+        subscriptionRepo.subscribeToChat(5001, 0, CLAN_TAG, 'management');
+
+        // Pre-seed season1 as an incomplete ongoing raid left behind before downtime
+        const staleOngoingRef = raidRepo.saveRaid({
+            clanTag: CLAN_TAG,
+            startTime: season1Start,
+            endTime: season1Start + raidDuration,
+            state: 'ongoing',
+            totalLoot: 10_000,
+            raidsCompleted: 1,
+            totalAttacks: 2,
+            enemyDistrictsDestroyed: 1,
+            offensiveReward: 100,
+            defensiveReward: 20,
+        });
+
+        const seasonsFromApi: CompleteRaidData[] = [
+            makeRaidData({
+                startTime: season0Start,
+                endTime: season0Start + raidDuration,
+                state: 'ended',
+                totalLoot: 150_000,
+                raidsCompleted: 6,
+            }),
+            makeRaidData({
+                startTime: season1Start,
+                endTime: season1Start + raidDuration,
+                state: 'ended',
+                totalLoot: 130_000,
+                raidsCompleted: 5,
+            }),
+            makeRaidData({
+                startTime: season2Start,
+                endTime: season2Start + raidDuration,
+                state: 'ended',
+                totalLoot: 120_000,
+                raidsCompleted: 5,
+            }),
+            makeRaidData({
+                startTime: season3Start,
+                endTime: season3Start + raidDuration,
+                state: 'ended',
+                totalLoot: 110_000,
+                raidsCompleted: 4,
+            }),
+        ];
+
+        const requestedLimits: (number | undefined)[] = [];
+        const apiClient: RaidApiClient = {
+            getCompleteRaidData: () => Promise.resolve(seasonsFromApi[0] ?? null),
+            getCompleteRaidSeasons: (_tag, _signal, limit) => {
+                requestedLimits.push(limit);
+                return Promise.resolve(seasonsFromApi);
+            },
+        };
+        const service = new RaidService(clansRepo, raidRepo, apiClient, txManager, recorder, clock);
+
+        const first = await service.updateData(CLAN_TAG);
+        const second = await service.updateData(CLAN_TAG);
+
+        expect(requestedLimits).toEqual([4, 4]);
+        expect(first.successFlag).toBe(true);
+        expect(second.successFlag).toBe(true);
+        // Only index=0 emits a live raids_ended event
+        expect(first.events).toHaveLength(1);
+        const liveEvent = first.events[0];
+        if (liveEvent?.type !== APPLICATION_EVENT_TYPES.raidsEnded) {
+            throw new Error('Expected live RaidsEndedEvent for index=0');
+        }
+
+        // All 4 seasons persisted as ended + is_complete = 1, including upgrading the stale ongoing season1
+        const storedRaids = db.connection
+            .prepare<
+                [],
+                {
+                    id: number;
+                    start_time: number;
+                    state: string;
+                    is_complete: number;
+                    total_loot: number;
+                }
+            >(
+                'SELECT id, start_time, state, is_complete, total_loot FROM clan_raids ORDER BY start_time ASC;',
+            )
+            .all();
+        expect(storedRaids).toHaveLength(4);
+        for (const row of storedRaids) {
+            expect(row.state).toBe('ended');
+            expect(row.is_complete).toBe(1);
+        }
+        const recoveredSeason1 = storedRaids.find((row) => row.start_time === season1Start);
+        expect(recoveredSeason1).toMatchObject({
+            id: staleOngoingRef.raidId,
+            state: 'ended',
+            is_complete: 1,
+            total_loot: 130_000,
+        });
+
+        // All 4 seasons have raids_ended in domain_events (3 via recordSkipped + 1 live),
+        // but ONLY the latest season (index=0) has pending destinations (summaries + discipline = 2)
+        expect(tableRowCount(db, 'domain_events')).toBe(4);
+        const pending = domainEventsRepo.getPendingDestinations(50);
+        expect(pending).toHaveLength(2);
+        expect(new Set(pending.map((d) => d.eventId))).toEqual(
+            new Set([String(liveEvent.raidReference.raidId)]),
+        );
+
+        // Materializing index=0 produces raids_comparison using all 3 recovered previous raids
+        const notificationRepo = new NotificationRepo(db);
+        const notificationService = new NotificationService({
+            notificationRepo,
+            clansRepo,
+            clanwarRepo: new ClanwarRepo(db),
+            clanwarsLeagueRepo: new ClanwarsLeagueRepo(db),
+            raidRepo,
+            subscriptionRepo,
+        });
+        const worker = new DomainEventWorker({
+            domainEventsRepo,
+            transactionManager: txManager,
+            deserializer: new DomainEventPayloadDeserializer(),
+            materializer: notificationService,
+            clock,
+        });
+        worker.processPending();
+
+        const comparisonRow = db.connection
+            .prepare<[], { message_text: string }>(
+                "SELECT message_text FROM notifications WHERE event_type = 'raids_comparison';",
+            )
+            .get();
+        expect(comparisonRow?.message_text).toContain('СРАВНЕНИЕ СО СРЕДНИМ ЗА 3 ПРЕДЫДУЩИХ РЕЙДА');
+        expect(comparisonRow?.message_text).not.toContain('Малая выборка');
+        expect(comparisonRow?.message_text).not.toContain('Неполное покрытие истории');
+    });
+
+    it('saves unobserved ended index=0 quietly when older than 24h, emits normally at exact 24h boundary or when previously observed ongoing', async () => {
+        const startTime = 1_700_000_000;
+        const endTime = startTime + 72 * SECONDS_PER_HOUR;
+
+        // 1. Unobserved index=0 ended > 24h ago (exact boundary + 1s) -> quiet via recordSkipped
+        {
+            const {
+                db,
+                clock,
+                clansRepo,
+                raidRepo,
+                subscriptionRepo,
+                domainEventsRepo,
+                apiClient,
+                service,
+            } = setup(endTime + RAID_ENDED_REPORT_FRESHNESS_WINDOW_SECONDS + 1);
+            clansRepo.insertMinimalClan(CLAN_TAG);
+            subscriptionRepo.saveTelegramChat(-1001, 0, 'Players');
+            subscriptionRepo.subscribeToChat(-1001, 0, CLAN_TAG, 'players');
+
+            apiClient.raidData = makeRaidData({ startTime, endTime, state: 'ended' });
+            const result = await service.updateData(CLAN_TAG);
+            expect(result.successFlag).toBe(true);
+            expect(result.events).toHaveLength(0);
+            expect(tableRowCount(db, 'clan_raids')).toBe(1);
+            expect(raidRepo.getRaidObservationByStartTime(CLAN_TAG, startTime)).toMatchObject({
+                state: 'ended',
+                isComplete: true,
+            });
+            // Recorded via recordSkipped for idempotency with 0 destinations
+            expect(tableRowCount(db, 'domain_events')).toBe(1);
+            expect(domainEventsRepo.getPendingDestinations(50)).toHaveLength(0);
+
+            // Even if polled again later -> still 0 destinations
+            clock.advance(15 * 60 * 1000);
+            await service.updateData(CLAN_TAG);
+            expect(tableRowCount(db, 'domain_events')).toBe(1);
+            expect(domainEventsRepo.getPendingDestinations(50)).toHaveLength(0);
+        }
+
+        // 2. Unobserved index=0 ended at exact 24h boundary (now - endTime === 86400) -> normal raids_ended
+        {
+            const { db, clansRepo, subscriptionRepo, domainEventsRepo, apiClient, service } = setup(
+                endTime + RAID_ENDED_REPORT_FRESHNESS_WINDOW_SECONDS,
+            );
+            clansRepo.insertMinimalClan(CLAN_TAG);
+            subscriptionRepo.saveTelegramChat(-1001, 0, 'Players');
+            subscriptionRepo.subscribeToChat(-1001, 0, CLAN_TAG, 'players');
+
+            apiClient.raidData = makeRaidData({ startTime, endTime, state: 'ended' });
+            const result = await service.updateData(CLAN_TAG);
+            expect(result.successFlag).toBe(true);
+            expect(result.events).toHaveLength(1);
+            expect(result.events[0]?.type).toBe(APPLICATION_EVENT_TYPES.raidsEnded);
+            expect(tableRowCount(db, 'domain_events')).toBe(1);
+            expect(domainEventsRepo.getPendingDestinations(50)).toHaveLength(1);
+        }
+
+        // 3. Previously observed ongoing index=0 that ended 36h ago (> 24h) -> STILL emits raids_ended normally
+        {
+            const { db, clock, clansRepo, subscriptionRepo, domainEventsRepo, apiClient, service } =
+                setup(startTime + 2 * SECONDS_PER_HOUR);
+            clansRepo.insertMinimalClan(CLAN_TAG);
+            subscriptionRepo.saveTelegramChat(-1001, 0, 'Players');
+            subscriptionRepo.subscribeToChat(-1001, 0, CLAN_TAG, 'players');
+
+            apiClient.raidData = makeRaidData({ startTime, endTime, state: 'ongoing' });
+            await service.updateData(CLAN_TAG);
+
+            // Outage across endTime + 36h
+            clock.setNow((endTime + 36 * SECONDS_PER_HOUR) * 1000);
+            apiClient.raidData = makeRaidData({ startTime, endTime, state: 'ended' });
+
+            const ended = await service.updateData(CLAN_TAG);
+            expect(ended.successFlag).toBe(true);
+            expect(ended.events).toHaveLength(1);
+            expect(ended.events[0]?.type).toBe(APPLICATION_EVENT_TYPES.raidsEnded);
+            expect(
+                domainEventsRepo
+                    .getPendingDestinations(50)
+                    .filter((d) => d.eventType === APPLICATION_EVENT_TYPES.raidsEnded),
+            ).toHaveLength(1);
+
+            // Subsequent poll 15 min later does not duplicate destinations
+            clock.advance(15 * 60 * 1000);
+            const repeated = await service.updateData(CLAN_TAG);
+            expect(repeated.successFlag).toBe(true);
+            expect(repeated.events).toHaveLength(0);
+            expect(
+                domainEventsRepo
+                    .getPendingDestinations(50)
+                    .filter((d) => d.eventType === APPLICATION_EVENT_TYPES.raidsEnded),
+            ).toHaveLength(1);
+            expect(tableRowCount(db, 'clan_raids')).toBe(1);
+        }
+    });
+
+    it('keeps active index=0 reminders normal while quietly backfilling historical index > 0 seasons', async () => {
+        const weekSeconds = 7 * 24 * SECONDS_PER_HOUR;
+        const prevStart = 1_700_000_000;
+        const currStart = prevStart + weekSeconds;
+        const raidDuration = 72 * SECONDS_PER_HOUR;
+
+        const { db, clock, clansRepo, raidRepo, subscriptionRepo, domainEventsRepo } = setup(
+            currStart + 10 * 60,
+        );
+        const txManager = new TransactionManager(db);
+        const recorder = new DomainEventRecorder(
+            new DomainEventPayloadSerializer(),
+            subscriptionRepo,
+            domainEventsRepo,
+        );
+
+        clansRepo.insertMinimalClan(CLAN_TAG);
+        subscriptionRepo.saveTelegramChat(-1001, 0, 'Players');
+        subscriptionRepo.subscribeToChat(-1001, 0, CLAN_TAG, 'players');
+
+        const apiClient: RaidApiClient = {
+            getCompleteRaidData: () => Promise.resolve(null),
+            getCompleteRaidSeasons: () =>
+                Promise.resolve([
+                    makeRaidData({
+                        startTime: currStart,
+                        endTime: currStart + raidDuration,
+                        state: 'ongoing',
+                        totalLoot: 50_000,
+                    }),
+                    makeRaidData({
+                        startTime: prevStart,
+                        endTime: prevStart + raidDuration,
+                        state: 'ended',
+                        totalLoot: 120_000,
+                    }),
+                ]),
+        };
+        const service = new RaidService(clansRepo, raidRepo, apiClient, txManager, recorder, clock);
+
+        const result = await service.updateData(CLAN_TAG);
+        expect(result.successFlag).toBe(true);
+        expect(result.events).toHaveLength(1);
+        expect(result.events[0]).toMatchObject({
+            type: APPLICATION_EVENT_TYPES.raidReminder,
+            kind: RAID_REMINDER_KINDS.started,
+        });
+        expect(tableRowCount(db, 'clan_raids')).toBe(2);
+        // 1 skipped raids_ended for prevStart + 1 live raid_reminder for currStart
+        expect(tableRowCount(db, 'domain_events')).toBe(2);
+        const pending = domainEventsRepo.getPendingDestinations(50);
+        expect(pending).toHaveLength(1);
+        expect(pending[0]?.eventType).toBe(APPLICATION_EVENT_TYPES.raidReminder);
     });
 });

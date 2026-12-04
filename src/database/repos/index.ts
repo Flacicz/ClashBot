@@ -19,6 +19,7 @@ export {
     type BestAttack,
     type ClanSide,
     type Clanwar,
+    type ClanwarAnalyticsWindow,
     type ClanwarAttack,
     type ClanwarAttackStats,
     type ClanwarClan,
@@ -87,6 +88,8 @@ export {
     type ActiveRaidEligibleMember,
     type ActiveRaidSnapshot,
     type CompletedRaidSummary,
+    type ExistingRaidObservation,
+    type RaidAnalyticsWindow,
 } from './raidRepo.js';
 export {
     GENERAL_CHAT_THREAD_ID,

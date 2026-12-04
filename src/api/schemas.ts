@@ -488,24 +488,16 @@ export const raidSeasonsResponseSchema = z.object({
     items: z.array(raidSeasonSchema),
 });
 
-export function parseRaidSeasonsResponse(
-    raw: unknown,
+function mapRaidSeasonItem(
+    item: z.output<typeof raidSeasonSchema>,
     clanTag: string,
     endpoint: string,
 ): CompleteRaidData | null {
-    const parsed = parseWithSchema(
-        raidSeasonsResponseSchema,
-        raw,
-        endpoint,
-        'capital raid seasons response',
-    );
-
-    const latest = parsed.items[0];
-    if (latest === undefined || latest.state === 'scheduled') {
+    if (item.state === 'scheduled') {
         return null;
     }
 
-    if (latest.members === undefined) {
+    if (item.members === undefined) {
         throw new CocApiError(
             `[CocApiClient] Invalid capital raid seasons response (endpoint = ${endpoint}): missing members array`,
             {
@@ -515,23 +507,23 @@ export function parseRaidSeasonsResponse(
         );
     }
 
-    const startTime = extractApiTime(latest.startTime);
-    const endTime = extractApiTime(latest.endTime);
+    const startTime = extractApiTime(item.startTime);
+    const endTime = extractApiTime(item.endTime);
 
     const clanRaid: ClanRaid = {
         clanTag,
         startTime: parseApiTimeToUnix(startTime),
         endTime: parseApiTimeToUnix(endTime),
-        state: latest.state,
-        totalLoot: latest.capitalTotalLoot,
-        raidsCompleted: latest.raidsCompleted,
-        totalAttacks: latest.totalAttacks,
-        enemyDistrictsDestroyed: latest.enemyDistrictsDestroyed,
-        offensiveReward: latest.offensiveReward,
-        defensiveReward: latest.defensiveReward,
+        state: item.state,
+        totalLoot: item.capitalTotalLoot,
+        raidsCompleted: item.raidsCompleted,
+        totalAttacks: item.totalAttacks,
+        enemyDistrictsDestroyed: item.enemyDistrictsDestroyed,
+        offensiveReward: item.offensiveReward,
+        defensiveReward: item.defensiveReward,
     };
 
-    const playerRaidSnapshots: PlayerRaidSnapshot[] = latest.members.map((member) => {
+    const playerRaidSnapshots: PlayerRaidSnapshot[] = item.members.map((member) => {
         const normalizedName = member.name?.trim();
         return {
             playerTag: member.tag,
@@ -545,6 +537,49 @@ export function parseRaidSeasonsResponse(
     });
 
     return { clanRaid, playerRaidSnapshots };
+}
+
+export function parseRaidSeasonsListResponse(
+    raw: unknown,
+    clanTag: string,
+    endpoint: string,
+): CompleteRaidData[] {
+    const parsed = parseWithSchema(
+        raidSeasonsResponseSchema,
+        raw,
+        endpoint,
+        'capital raid seasons response',
+    );
+
+    const seasons: CompleteRaidData[] = [];
+    for (const item of parsed.items) {
+        const mapped = mapRaidSeasonItem(item, clanTag, endpoint);
+        if (mapped !== null) {
+            seasons.push(mapped);
+        }
+    }
+
+    return seasons;
+}
+
+export function parseRaidSeasonsResponse(
+    raw: unknown,
+    clanTag: string,
+    endpoint: string,
+): CompleteRaidData | null {
+    const parsed = parseWithSchema(
+        raidSeasonsResponseSchema,
+        raw,
+        endpoint,
+        'capital raid seasons response',
+    );
+
+    const latest = parsed.items[0];
+    if (latest === undefined) {
+        return null;
+    }
+
+    return mapRaidSeasonItem(latest, clanTag, endpoint);
 }
 
 export const cwlMemberSchema = z.object({

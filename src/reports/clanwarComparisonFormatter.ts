@@ -16,12 +16,28 @@ import {
     type ClanwarWarStats,
 } from '../database/repos/clanwarRepo.js';
 import type { WarEndedEvent } from '../events/applicationEvents.js';
+import {
+    formatClanwarCoverageGapNote,
+    type AnalyticsTimeWindow,
+    type SyncOutageCoverageReader,
+} from './coverageGapNote.js';
 import { formatFixedHalfToEven } from './numberFormat.js';
 
 export interface ClanwarComparisonReader {
     getClanwarStats(reference: ClanwarReference): ClanwarWarStats;
     getPreviousClanwars(currentWar: ClanwarReference, limit: number): ClanwarReference[];
+    countSkippedIncompleteClanwars?(
+        currentWar: ClanwarReference,
+        limit: number,
+        nowEpochSeconds?: number,
+    ): number;
+    getClanwarAnalyticsWindowBounds?(
+        currentWar: ClanwarReference,
+        limit: number,
+    ): AnalyticsTimeWindow | null;
 }
+
+const CLANWAR_SERVICE_NAME = 'ClanwarService';
 
 const PREVIOUS_WARS_FOR_REPORT = 4;
 const ACTIVITY_RATE_SIGNIFICANCE_THRESHOLD =
@@ -415,9 +431,13 @@ export class ClanwarComparisonFormatter {
     static readonly EventType = 'war_comparison';
 
     readonly #clanwarRepo: ClanwarComparisonReader;
+    readonly #syncOutageRepo?: SyncOutageCoverageReader;
 
-    constructor(clanwarRepo: ClanwarComparisonReader) {
+    constructor(clanwarRepo: ClanwarComparisonReader, syncOutageRepo?: SyncOutageCoverageReader) {
         this.#clanwarRepo = clanwarRepo;
+        if (syncOutageRepo !== undefined) {
+            this.#syncOutageRepo = syncOutageRepo;
+        }
     }
 
     format(event: WarEndedEvent, options?: ClanwarComparisonFormatOptions): string {
@@ -427,11 +447,42 @@ export class ClanwarComparisonFormatter {
             PREVIOUS_WARS_FOR_REPORT,
         );
 
+        if (previousWarReferences.length === 0) {
+            return '';
+        }
+
         const previousWarStats = previousWarReferences.map((reference) =>
             this.#clanwarRepo.getClanwarStats(reference),
         );
 
-        const reportData = buildComparisonData(currentWarStats, previousWarStats, options);
+        const skippedIncompleteCount =
+            this.#clanwarRepo.countSkippedIncompleteClanwars?.(
+                event.warReference,
+                PREVIOUS_WARS_FOR_REPORT,
+            ) ?? 0;
+
+        let overlappingOutagesCount = 0;
+        if (this.#syncOutageRepo !== undefined) {
+            const windowBounds = this.#clanwarRepo.getClanwarAnalyticsWindowBounds?.(
+                event.warReference,
+                PREVIOUS_WARS_FOR_REPORT,
+            );
+            if (windowBounds !== undefined && windowBounds !== null) {
+                overlappingOutagesCount = this.#syncOutageRepo.countOverlappingOutages(
+                    event.clanTag,
+                    CLANWAR_SERVICE_NAME,
+                    windowBounds.periodStart,
+                    windowBounds.periodEnd,
+                );
+            }
+        }
+
+        const reportData: ClanwarComparisonData = {
+            ...buildComparisonData(currentWarStats, previousWarStats, options),
+            ...(skippedIncompleteCount > 0 || overlappingOutagesCount > 0
+                ? { coverageGap: { skippedIncompleteCount, overlappingOutagesCount } }
+                : {}),
+        };
         return ClanwarComparisonFormatter.buildReport(reportData);
     }
 
@@ -459,6 +510,11 @@ export class ClanwarComparisonFormatter {
         const currentStarDifference = currentWar.homeStars - currentWar.opponentStars;
 
         report += `Разница по звёздам: ${formatSignedInteger(previousStarDifference)} → ${formatSignedInteger(currentStarDifference)}\n\n`;
+
+        const coverageGapNote = formatClanwarCoverageGapNote(reportData.coverageGap);
+        if (coverageGapNote.length > 0) {
+            report += `${coverageGapNote}\n\n`;
+        }
 
         report += '📊 <b>СРАВНЕНИЕ С ПРЕДЫДУЩЕЙ ВОЙНОЙ</b>\n';
         report += 'Для долевых метрик изменение указано в процентных пунктах (п.п.).\n';

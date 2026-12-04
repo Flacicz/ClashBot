@@ -5,6 +5,7 @@ import {
     CocApiError,
     CwlWarRoundCache,
     DEFAULT_COC_API_TIMEOUT_MS,
+    DEFAULT_RAID_SEASONS_LIMIT,
     buildEndpointUrl,
     createCocApiClientFromConfig,
     encodeClanTag,
@@ -1487,5 +1488,90 @@ describe('CocApiClient integration with loopback HTTPS server', () => {
         ).rejects.toThrow(CocApiError);
         expect(roundCache.has('#WAR_BAD_SCHEMA')).toBe(false);
         expect(badSchemaAttempts).toBe(1);
+    });
+
+    it('fetches up to 4 capital raid seasons by default via getCompleteRaidSeasons and handles 404 / invalid limits', async () => {
+        const requestedUrls: string[] = [];
+        const server = trackServer(
+            await startLoopbackServer(
+                (_req, res, recorded) => {
+                    requestedUrls.push(recorded.url);
+                    if (recorded.url === '/clans/%232PPLQ/capitalraidseasons?limit=4') {
+                        jsonResponse(res, 200, {
+                            items: [
+                                {
+                                    state: 'ongoing',
+                                    startTime: '20260821T070000.000Z',
+                                    endTime: '20260824T070000.000Z',
+                                    capitalTotalLoot: 140000,
+                                    raidsCompleted: 4,
+                                    totalAttacks: 40,
+                                    enemyDistrictsDestroyed: 12,
+                                    offensiveReward: 950,
+                                    defensiveReward: 320,
+                                    members: [
+                                        {
+                                            tag: '#P1',
+                                            name: 'Leader',
+                                            attacks: 6,
+                                            bonusAttackLimit: 1,
+                                            capitalResourcesLooted: 28000,
+                                        },
+                                    ],
+                                },
+                                {
+                                    state: 'ended',
+                                    startTime: '20260814T070000.000Z',
+                                    endTime: '20260817T070000.000Z',
+                                    capitalTotalLoot: 120000,
+                                    raidsCompleted: 3,
+                                    totalAttacks: 30,
+                                    enemyDistrictsDestroyed: 9,
+                                    offensiveReward: 900,
+                                    defensiveReward: 300,
+                                    members: [],
+                                },
+                            ],
+                        });
+                        return;
+                    }
+                    if (recorded.url === '/clans/%23404/capitalraidseasons?limit=4') {
+                        jsonResponse(res, 404, { reason: 'notFound' });
+                        return;
+                    }
+                    jsonResponse(res, 404, { reason: 'notFound' });
+                },
+                { tls: true },
+            ),
+        );
+
+        const client = trackClient(
+            new CocApiClient({
+                token: 'tok',
+                baseUrl: server.baseUrl,
+                ...(server.trustedDispatcher !== undefined
+                    ? { dispatcher: server.trustedDispatcher }
+                    : {}),
+            }),
+        );
+
+        expect(DEFAULT_RAID_SEASONS_LIMIT).toBe(4);
+        const seasons = await client.getCompleteRaidSeasons('#2PPLQ');
+        expect(requestedUrls).toEqual(['/clans/%232PPLQ/capitalraidseasons?limit=4']);
+        expect(seasons).toHaveLength(2);
+        expect(seasons[0]?.clanRaid.state).toBe('ongoing');
+        expect(seasons[1]?.clanRaid.state).toBe('ended');
+
+        expect(await client.getCompleteRaidSeasons('#404')).toEqual([]);
+
+        await expect(client.getCompleteRaidSeasons('#2PPLQ', undefined, 0)).rejects.toThrow(
+            RangeError,
+        );
+        await expect(client.getCompleteRaidSeasons('#2PPLQ', undefined, -2)).rejects.toThrow(
+            RangeError,
+        );
+        await expect(client.getCompleteRaidSeasons('#2PPLQ', undefined, 1.5)).rejects.toThrow(
+            RangeError,
+        );
     });
 });

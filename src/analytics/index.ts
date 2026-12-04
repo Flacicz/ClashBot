@@ -1,3 +1,4 @@
+export type { CoverageGapInfo } from './coverageGap.js';
 export {
     buildComparisonData,
     calculateHistoricalAverages,

@@ -146,4 +146,41 @@ describe('SyncOutageRepo', () => {
             repo.recordFailure('#MISSING', 'ClanInfoService');
         }).toThrow(DatabaseError);
     });
+
+    it('counts closed and open outages overlapping a given analytics period with strict clan and service isolation', () => {
+        const { db, repo } = setup();
+        seedClan(db, '#CLAN1');
+        seedClan(db, '#CLAN2');
+
+        const insertOutage = db.connection.prepare(
+            `INSERT INTO sync_outages (clan_tag, service_name, failure_count, started_at, recovered_at)
+             VALUES (?, ?, 1, ?, ?);`,
+        );
+
+        // Strictly before [1000, 5000] -> excluded
+        insertOutage.run('#CLAN1', 'ClanwarService', 500, 999);
+        // Touches start boundary (recovered_at === 1000) -> included
+        insertOutage.run('#CLAN1', 'ClanwarService', 800, 1000);
+        // Fully inside [1000, 5000] -> included
+        insertOutage.run('#CLAN1', 'ClanwarService', 2000, 3000);
+        // Open outage starting at end boundary (started_at === 5000, recovered_at IS NULL) -> included
+        insertOutage.run('#CLAN1', 'ClanwarService', 5000, null);
+        // Different service overlapping same window -> excluded for ClanwarService
+        insertOutage.run('#CLAN1', 'RaidService', 2500, 3500);
+        // Different clan overlapping same window -> excluded for #CLAN1
+        insertOutage.run('#CLAN2', 'ClanwarService', 2500, 3500);
+
+        expect(repo.countOverlappingOutages('#CLAN1', 'ClanwarService', 1000, 5000)).toBe(3);
+        // Period strictly before the open outage [1000, 4999] -> excludes outage starting at 5000
+        expect(repo.countOverlappingOutages('#CLAN1', 'ClanwarService', 1000, 4999)).toBe(2);
+        // RaidService has only its own outage
+        expect(repo.countOverlappingOutages('#CLAN1', 'RaidService', 1000, 5000)).toBe(1);
+        // Out-of-range period strictly after closed outages but still overlapped by open outage at 5000
+        expect(repo.countOverlappingOutages('#CLAN1', 'ClanwarService', 6000, 7000)).toBe(1);
+        // Period strictly before all outages
+        expect(repo.countOverlappingOutages('#CLAN1', 'ClanwarService', 100, 400)).toBe(0);
+        // Invalid bounds -> 0
+        expect(repo.countOverlappingOutages('#CLAN1', 'ClanwarService', 5000, 1000)).toBe(0);
+        expect(repo.countOverlappingOutages('#CLAN1', 'ClanwarService', 0, 0)).toBe(0);
+    });
 });

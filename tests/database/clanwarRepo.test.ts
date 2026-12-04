@@ -1426,4 +1426,49 @@ describe('ClanwarRepo', () => {
             end_time: 32_000,
         });
     });
+
+    it('enforces passed end_time in countSkippedIncompleteClanwars and computes analytics window bounds', () => {
+        const { repo } = setup();
+
+        const saveWar = (uid: string, prep: number, end: number, state: string) =>
+            repo.saveCompleteClanwarData(
+                makeWar({
+                    warUID: uid,
+                    state,
+                    warType: WarTypes.Regular,
+                    preparationStartTime: prep,
+                    startTime: prep + 100,
+                    endTime: end,
+                }),
+                {
+                    home: makeHomeClan(),
+                    opponent: makeOpponentClan({ clanTag: `#OPP-${uid}` }),
+                },
+                [],
+                { home: [], opponent: [] },
+            );
+
+        saveWar('w-c1', 1_000, 1_200, 'warEnded');
+        // Incomplete war whose end_time already passed relative to current (2_200 <= 3_200)
+        saveWar('w-inc-past', 2_000, 2_200, 'inWar');
+        // Incomplete war whose end_time is still in the future relative to current (9_999 > 3_200)
+        saveWar('w-inc-future', 2_500, 9_999, 'inWar');
+        const current = saveWar('w-current', 3_000, 3_200, 'warEnded');
+
+        expect(repo.countSkippedIncompleteClanwars(current, 4)).toBe(1);
+        expect(repo.countSkippedIncompleteClanwars(current, 4, 2_100)).toBe(0);
+        expect(repo.countSkippedIncompleteClanwars(current, 4, 2_200)).toBe(1);
+
+        // Fewer complete wars than limit (1 < 4) => window starts at 0
+        expect(repo.getClanwarAnalyticsWindowBounds(current, 4)).toEqual({
+            periodStart: 0,
+            periodEnd: 3_200,
+        });
+        // Full window (limit = 1) => window starts at oldest included war prep time (1_000)
+        expect(repo.getClanwarAnalyticsWindowBounds(current, 1)).toEqual({
+            periodStart: 1_000,
+            periodEnd: 3_200,
+        });
+        expect(repo.getClanwarAnalyticsWindowBounds(current, 0)).toBeNull();
+    });
 });

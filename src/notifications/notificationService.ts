@@ -9,6 +9,7 @@ import {
 } from '../database/repos/notificationRepo.js';
 import type { RaidRepo } from '../database/repos/raidRepo.js';
 import type { SubscriptionRepo } from '../database/repos/subscriptionRepo.js';
+import type { SyncOutageRepo } from '../database/repos/syncOutageRepo.js';
 import type { TransactionManager } from '../database/transactionManager.js';
 import {
     APPLICATION_EVENT_TYPES,
@@ -104,6 +105,7 @@ export interface NotificationServiceDependencies {
     readonly clanwarsLeagueRepo?: ClanwarsLeagueRepo;
     readonly raidRepo?: RaidRepo;
     readonly subscriptionRepo?: SubscriptionRepo;
+    readonly syncOutageRepo?: SyncOutageRepo;
     readonly transactionManager?: TransactionManager;
     readonly notificationWorker?: WakeableNotificationWorker;
     readonly playerJoinedFormatter?: EventFormatter<PlayerJoinedClanEvent>;
@@ -215,6 +217,7 @@ export class NotificationService implements DomainEventMaterializer {
             new RaidsComparisonFormatter(
                 requireDep(deps.clansRepo, 'clansRepo'),
                 requireDep(deps.raidRepo, 'raidRepo'),
+                deps.syncOutageRepo,
             );
         this.raidsViolationsFormatter =
             deps.raidsViolationsFormatter ??
@@ -227,12 +230,16 @@ export class NotificationService implements DomainEventMaterializer {
             new ClanwarViolationsFormatter(requireDep(deps.clanwarRepo, 'clanwarRepo'));
         this.clanwarComparisonFormatter =
             deps.clanwarComparisonFormatter ??
-            new ClanwarComparisonFormatter(requireDep(deps.clanwarRepo, 'clanwarRepo'));
+            new ClanwarComparisonFormatter(
+                requireDep(deps.clanwarRepo, 'clanwarRepo'),
+                deps.syncOutageRepo,
+            );
         this.clanwarRosterFormatter =
             deps.clanwarRosterFormatter ??
             new ClanwarRosterFormatter(
                 requireDep(deps.clansRepo, 'clansRepo'),
                 requireDep(deps.clanwarRepo, 'clanwarRepo'),
+                deps.syncOutageRepo,
             );
         this.clanwarsLeagueRoundEndedFormatter =
             deps.clanwarsLeagueRoundEndedFormatter ??

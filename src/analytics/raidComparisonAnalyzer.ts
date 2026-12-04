@@ -1,4 +1,5 @@
 import type { RaidComparisonStats } from '../models/raid.js';
+import type { CoverageGapInfo } from './coverageGap.js';
 
 export interface RaidHistoricalAverages {
     readonly raidsCount: number;
@@ -66,6 +67,7 @@ export interface RaidComparisonData {
     readonly previousRaid: RaidComparisonStats | null;
     readonly previousRaidsAverage: RaidHistoricalAverages | null;
     readonly performanceComparison: RaidPerformanceComparison | null;
+    readonly coverageGap?: CoverageGapInfo;
 }
 
 const AVERAGE_RAIDS_COUNT = 3;

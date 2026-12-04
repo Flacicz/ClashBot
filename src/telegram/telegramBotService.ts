@@ -26,6 +26,7 @@ import {
     type RaidRepo,
     type SubscriptionRecord,
     type SubscriptionRepo,
+    type SyncOutageRepo,
     type TransactionManager,
 } from '../database/index.js';
 import { createLogger, type Logger } from '../logging/logger.js';
@@ -231,6 +232,7 @@ export interface TelegramBotServiceDependencies {
     readonly clanwarsLeagueRepo?: ClanwarsLeagueRepo;
     readonly raidRepo?: RaidRepo;
     readonly subscriptionRepo: SubscriptionRepo;
+    readonly syncOutageRepo?: SyncOutageRepo;
     readonly domainEventsRepo: DomainEventsRepo;
     readonly notificationRepo?: NotificationRepo;
     readonly transactionManager: TransactionManager;
@@ -520,6 +522,7 @@ export class TelegramBotService {
     private readonly clanwarsLeagueRepo?: ClanwarsLeagueRepo;
     private readonly raidRepo?: RaidRepo;
     private readonly subscriptionRepo: SubscriptionRepo;
+    private readonly syncOutageRepo?: SyncOutageRepo;
     private readonly domainEventsRepo: DomainEventsRepo;
     private readonly notificationRepo?: NotificationRepo;
     private readonly transactionManager: TransactionManager;
@@ -551,6 +554,9 @@ export class TelegramBotService {
         }
         if (deps.raidRepo !== undefined) {
             this.raidRepo = deps.raidRepo;
+        }
+        if (deps.syncOutageRepo !== undefined) {
+            this.syncOutageRepo = deps.syncOutageRepo;
         }
         this.subscriptionRepo = deps.subscriptionRepo;
         this.domainEventsRepo = deps.domainEventsRepo;
@@ -2178,6 +2184,9 @@ export class TelegramBotService {
             {
                 clansRepo: this.clansRepo,
                 clanwarRepo: this.clanwarRepo,
+                ...(this.syncOutageRepo !== undefined
+                    ? { syncOutageRepo: this.syncOutageRepo }
+                    : {}),
             },
             subscription,
         );

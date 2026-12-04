@@ -222,9 +222,16 @@ export interface GetCompleteClanwarsLeagueDataOptions {
     readonly roundCache?: CwlWarRoundCache;
 }
 
+export const DEFAULT_RAID_SEASONS_LIMIT = 4;
+
 export interface ClashOfClansApi {
     getCompleteClanData(clanTag: string, signal?: AbortSignal): Promise<CompleteClanData | null>;
     getCompleteRaidData(clanTag: string, signal?: AbortSignal): Promise<CompleteRaidData | null>;
+    getCompleteRaidSeasons?(
+        clanTag: string,
+        signal?: AbortSignal,
+        limit?: number,
+    ): Promise<CompleteRaidData[]>;
     getCompleteClanwarData(
         clanTag: string,
         signal?: AbortSignal,
