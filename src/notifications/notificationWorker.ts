@@ -7,7 +7,7 @@ import {
     type PendingNotification,
 } from '../database/repos/notificationRepo.js';
 import { RetryPolicy } from '../database/retryPolicy.js';
-import type { Logger } from '../logging/logger.js';
+import { sanitizeSecretString, type Logger } from '../logging/logger.js';
 import type { TelegramDestinationLifecycle } from '../services/telegramSubscriptionLifecycle.js';
 import type { WakeableNotificationWorker } from './notificationService.js';
 import {
@@ -386,7 +386,7 @@ export class NotificationWorker implements WakeableNotificationWorker {
         notification: PendingNotification,
         classification: TelegramErrorClassification,
     ): boolean {
-        const errorMessage = classification.message;
+        const errorMessage = sanitizeSecretString(classification.message);
         const nextAttempt = notification.attempts + 1;
         const attemptsExhausted = nextAttempt >= this.retryPolicy.maxAttempts;
 

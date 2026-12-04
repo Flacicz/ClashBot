@@ -8,7 +8,7 @@ import {
 import { RetryPolicy } from '../database/retryPolicy.js';
 import type { TransactionManager } from '../database/transactionManager.js';
 import type { ApplicationEvent } from '../events/applicationEvents.js';
-import type { Logger } from '../logging/logger.js';
+import { describeError, type Logger } from '../logging/logger.js';
 import type {
     DomainEventMaterializer,
     WakeableNotificationWorker,
@@ -220,7 +220,7 @@ export class DomainEventWorker {
                     return;
                 }
 
-                const errorMessage = error instanceof Error ? error.message : String(error);
+                const errorMessage = describeError(error);
                 this.handleFailure(destination, errorMessage);
 
                 if (this.shouldStop(signal)) {

@@ -7,7 +7,7 @@ import { RetryPolicy } from '../database/retryPolicy.js';
 import type { TransactionManager } from '../database/transactionManager.js';
 import type { DomainEventRecorder } from '../domainEvents/domainEventRecorder.js';
 import { APPLICATION_EVENT_TYPES, type ApplicationEvent } from '../events/applicationEvents.js';
-import type { Logger } from '../logging/logger.js';
+import { sanitizeSecretString, type Logger } from '../logging/logger.js';
 import { createSyncError, type SyncResult } from './syncResult.js';
 import type { SyncService } from './syncService.js';
 
@@ -341,16 +341,21 @@ export class ClanManager implements WakeableClanManager {
                         return true;
                     }
 
+                    const sanitizedErrorMsg = sanitizeSecretString(result.errorMsg);
                     this.logger?.error(
                         {
                             service: serviceName,
                             clanTag,
                             maxAttempts: this.retryPolicy.maxAttempts,
-                            errorMsg: result.errorMsg,
+                            errorMsg: sanitizedErrorMsg,
                         },
                         '[ClanManager] Service completely failed after max attempts',
                     );
-                    this.handleSyncFailure(result);
+                    this.handleSyncFailure(
+                        sanitizedErrorMsg === result.errorMsg
+                            ? result
+                            : { ...result, errorMsg: sanitizedErrorMsg },
+                    );
                     continue;
                 }
 
@@ -506,7 +511,7 @@ export class ClanManager implements WakeableClanManager {
                     type: APPLICATION_EVENT_TYPES.syncFailure,
                     clanTag: syncResult.clanTag,
                     serviceName: syncResult.serviceName,
-                    errorMsg: syncResult.errorMsg,
+                    errorMsg: sanitizeSecretString(syncResult.errorMsg),
                     attempts: outage.failureCount,
                     outageId: outage.id,
                 },

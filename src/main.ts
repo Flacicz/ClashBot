@@ -1,12 +1,13 @@
 import { loadConfigFromArgs } from './config/loadConfig.js';
 import { type AppConfig } from './config/configSchema.js';
-import { createLogger, type Logger } from './logging/logger.js';
+import { createLogger, type CreateLoggerOptions, type Logger } from './logging/logger.js';
 import { createApplication, type Application, type ApplicationOptions } from './app/application.js';
 import { runOutboxCli, type OutboxCliOptions } from './app/outboxCli.js';
 import { ShutdownCoordinator, type SignalSource } from './app/shutdownCoordinator.js';
 
 export interface MainDependencies {
     readonly logger?: Logger;
+    readonly loggerOptions?: CreateLoggerOptions;
     readonly coordinator?: ShutdownCoordinator;
     readonly signalSource?: SignalSource;
     readonly loadConfig?: (argv: readonly string[]) => AppConfig;
@@ -34,21 +35,31 @@ export async function main(argv: readonly string[], deps: MainDependencies = {})
         return runOutboxCli(argv.slice(1), deps.outboxCliOptions);
     }
 
-    const logger = deps.logger ?? createLogger();
-    const coordinator =
-        deps.coordinator ??
-        new ShutdownCoordinator({
+    let logger: Logger | undefined = deps.logger;
+    let coordinator: ShutdownCoordinator | undefined = deps.coordinator;
+    let removeSignalHandlers: (() => void) | undefined;
+
+    try {
+        const load = deps.loadConfig ?? ((args: readonly string[]) => loadConfigFromArgs(args));
+        const config = load(argv);
+
+        logger ??= createLogger({
+            ...deps.loggerOptions,
+            secrets: [
+                ...(deps.loggerOptions?.secrets ?? []),
+                config.supercellToken,
+                config.telegramToken,
+            ],
+        });
+        coordinator ??= new ShutdownCoordinator({
             logger,
             ...(deps.applicationOptions?.clock !== undefined
                 ? { clock: deps.applicationOptions.clock }
                 : {}),
         });
-    logger.info('[Main] Starting ClashBot');
+        removeSignalHandlers = coordinator.installSignalHandlers(deps.signalSource);
 
-    const removeSignalHandlers = coordinator.installSignalHandlers(deps.signalSource);
-    try {
-        const load = deps.loadConfig ?? ((args: readonly string[]) => loadConfigFromArgs(args));
-        const config = load(argv);
+        logger.info('[Main] Starting ClashBot');
         logger.info('[Main] Configuration loaded successfully');
 
         const create = deps.createApplication ?? createApplication;
@@ -71,10 +82,13 @@ export async function main(argv: readonly string[], deps: MainDependencies = {})
         logger.info('[Main] Shutdown completed successfully');
         return EXIT_OK;
     } catch (error: unknown) {
-        logger.fatal({ err: error }, '[Main] Application startup failed');
-        await coordinator.shutdown().catch(() => undefined);
+        const errorLogger = logger ?? createLogger(deps.loggerOptions);
+        errorLogger.fatal({ err: error }, '[Main] Application startup failed');
+        if (coordinator !== undefined) {
+            await coordinator.shutdown().catch(() => undefined);
+        }
         return EXIT_FAILURE;
     } finally {
-        removeSignalHandlers();
+        removeSignalHandlers?.();
     }
 }
