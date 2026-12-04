@@ -11,6 +11,7 @@ import {
     MigratorManager,
     NOTIFICATION_EXPIRED_ERROR,
     NotificationRepo,
+    SYNC_OUTAGE_RECOVERED_ERROR,
     SubscriptionRepo,
     TransactionManager,
 } from '../../src/database/index.js';
@@ -583,17 +584,18 @@ describe('NotificationRepo', () => {
             false,
         );
 
-        // Initially only part 1 of each notification is eligible
+        // Initially only part 1 of each notification is eligible; round-robin selects one item
+        // per destination (chat_id, message_thread_id) first while preserving part 1..N ordering.
         const batch1 = repo.getPending(20);
         expect(batch1.map((n) => [n.eventType, n.partIndex, n.partCount])).toEqual([
             ['war_roster_reliability', 1, 3],
-            ['war_violations', 1, 1],
             ['war_ended', 1, 2],
+            ['war_violations', 1, 1],
         ]);
 
         const rosterPart1 = mustExist(batch1[0], 'rosterPart1');
-        const violations = mustExist(batch1[1], 'violations');
-        const legacyPart1 = mustExist(batch1[2], 'legacyPart1');
+        const legacyPart1 = mustExist(batch1[1], 'legacyPart1');
+        const violations = mustExist(batch1[2], 'violations');
 
         const nowTs = Math.floor(Date.now() / 1000);
 
@@ -1501,5 +1503,191 @@ describe('NotificationRepo', () => {
         expect(requeue.requeuedCount).toBe(0);
         expect(requeue.skippedBlockedByCancelledPart).toBe(1);
         expect(requeue.skippedIds).toEqual([p2Id]);
+    });
+
+    it('selects pending notifications fairly round-robin across (chat_id, message_thread_id) destinations while preserving intra-destination FIFO and part_index order', () => {
+        const { db, repo } = setup();
+        const baseTs = 1_700_000_000;
+
+        // Backlog for chat -1001 thread 0 (including a 2-part message first, then 3 single-part messages)
+        repo.enqueueIfAbsent('A-mp-1', 'war_ended', 'a-mp', -1001, 0, 1, 2);
+        repo.enqueueIfAbsent('A-mp-2', 'war_ended', 'a-mp', -1001, 0, 2, 2);
+        repo.enqueueIfAbsent('A-2', 'PlayerJoinedClanEvent', 'a-2', -1001, 0);
+        repo.enqueueIfAbsent('A-3', 'PlayerJoinedClanEvent', 'a-3', -1001, 0);
+        repo.enqueueIfAbsent('A-4', 'PlayerJoinedClanEvent', 'a-4', -1001, 0);
+
+        // Two messages for another chat (-2002, thread 0)
+        repo.enqueueIfAbsent('B-1', 'PlayerJoinedClanEvent', 'b-1', -2002, 0);
+        repo.enqueueIfAbsent('B-2', 'PlayerJoinedClanEvent', 'b-2', -2002, 0);
+
+        // Two messages for a separate forum topic of chat -1001 (thread 7)
+        repo.enqueueIfAbsent('T-1', 'PlayerJoinedClanEvent', 't-1', -1001, 7);
+        repo.enqueueIfAbsent('T-2', 'PlayerJoinedClanEvent', 't-2', -1001, 7);
+
+        // Make timestamps explicit and deterministic so chat -1001 thread 0 is strictly oldest
+        db.connection
+            .prepare('UPDATE notifications SET created_at = ?, next_attempt_at = ?;')
+            .run(baseTs, baseTs);
+
+        // With limit=3, each of the 3 destinations gets exactly 1 slot in round 1
+        const round1 = repo.getPending(3, baseTs);
+        expect(round1.map((n) => n.messageText)).toEqual(['A-mp-1', 'B-1', 'T-1']);
+
+        // With limit=6, round 1 completes across all 3 destinations before round 2 begins;
+        // A-mp-2 remains blocked until A-mp-1 is sent.
+        const twoRounds = repo.getPending(6, baseTs);
+        expect(twoRounds.map((n) => n.messageText)).toEqual([
+            'A-mp-1',
+            'B-1',
+            'T-1',
+            'A-2',
+            'B-2',
+            'T-2',
+        ]);
+
+        // Once A-mp-1 is marked sent, A-mp-2 unlocks as rank 1 for (-1001, 0) ahead of A-2
+        const aMp1 = mustExist(round1[0], 'A-mp-1');
+        expect(repo.claimForSending(aMp1.id, baseTs)).toBe(true);
+        expect(repo.markAsSent(aMp1.id)).toBe(true);
+
+        const afterPart1 = repo.getPending(4, baseTs);
+        expect(afterPart1.map((n) => n.messageText)).toEqual(['A-mp-2', 'B-1', 'T-1', 'A-2']);
+    });
+
+    it('guards SyncRecoveryEvent in getPending and atomically cancels undelivered SyncFailureEvent/SyncRecoveryEvent pairs across pending, sending, failed, and unmaterialized states', () => {
+        const { db, domainEventsRepo, repo } = setup();
+        const now = 1_700_000_000;
+
+        // 1) Paired SyncFailureEvent in 'pending' (delayed retry backoff): SyncRecoveryEvent must not leak from getPending
+        repo.enqueueIfAbsent('Fail 10', 'SyncFailureEvent', '10', -1001, 0);
+        const fail10 = mustExist(repo.getPending(10, now)[0], 'fail10');
+        expect(repo.claimForSending(fail10.id, now)).toBe(true);
+        expect(repo.reschedule(fail10.id, now + 60, 'HTTP 503')).toBe(true);
+
+        repo.enqueueIfAbsent('Rec 10', 'SyncRecoveryEvent', '10', -1001, 0);
+        // Recovery MUST NOT be selected while failure is pending retry
+        expect(repo.getPending(10, now)).toEqual([]);
+
+        // Batch cancellation cancels BOTH failure and recovery
+        const batchResult1 = repo.cancelSupersededSyncOutagePairs();
+        expect(batchResult1).toEqual({
+            cancelledFailures: 1,
+            cancelledFailureDestinations: 0,
+            cancelledRecoveries: 1,
+        });
+        expect(repo.getPending(10, now + 120)).toEqual([]);
+
+        const outage10Rows = db.connection
+            .prepare<[string], { event_type: string; status: string; last_error: string | null }>(
+                'SELECT event_type, status, last_error FROM notifications WHERE event_id = ? ORDER BY id;',
+            )
+            .all('10');
+        expect(outage10Rows).toEqual([
+            {
+                event_type: 'SyncFailureEvent',
+                status: 'cancelled',
+                last_error: SYNC_OUTAGE_RECOVERED_ERROR,
+            },
+            {
+                event_type: 'SyncRecoveryEvent',
+                status: 'cancelled',
+                last_error: SYNC_OUTAGE_RECOVERED_ERROR,
+            },
+        ]);
+
+        // 2) Paired SyncFailureEvent in 'sending': reconcile cancels failure (clearing claimed_at) and suppresses recovery
+        repo.enqueueIfAbsent('Fail 11', 'SyncFailureEvent', '11', -1001, 0);
+        const fail11 = mustExist(repo.getPending(10, now)[0], 'fail11');
+        expect(repo.claimForSending(fail11.id, now)).toBe(true);
+
+        const rec11 = repo.reconcileSyncRecoveryForDestination({
+            outageId: '11',
+            chatId: -1001,
+            messageThreadId: 0,
+        });
+        expect(rec11).toEqual({
+            suppressedRecovery: true,
+            cancelledFailureNotifications: 1,
+            cancelledFailureDestinations: 0,
+        });
+
+        const fail11Row = db.connection
+            .prepare<
+                [number],
+                { status: string; claimed_at: number | null; last_error: string | null }
+            >('SELECT status, claimed_at, last_error FROM notifications WHERE id = ?;')
+            .get(fail11.id);
+        expect(fail11Row).toEqual({
+            status: 'cancelled',
+            claimed_at: null,
+            last_error: SYNC_OUTAGE_RECOVERED_ERROR,
+        });
+
+        // 3) Paired SyncFailureEvent in 'failed': reconcile cancels failure and suppresses recovery
+        repo.enqueueIfAbsent('Fail 12', 'SyncFailureEvent', '12', -1001, 0);
+        const fail12 = mustExist(repo.getPending(10, now)[0], 'fail12');
+        expect(repo.claimForSending(fail12.id, now)).toBe(true);
+        expect(repo.markAsFailed(fail12.id, 'HTTP 500 exhausted')).toBe(true);
+
+        const rec12 = repo.reconcileSyncRecoveryForDestination({
+            outageId: '12',
+            chatId: -1001,
+            messageThreadId: 0,
+        });
+        expect(rec12).toEqual({
+            suppressedRecovery: true,
+            cancelledFailureNotifications: 1,
+            cancelledFailureDestinations: 0,
+        });
+
+        // 4) Paired SyncFailureEvent still pending in domain_event_destinations (not yet materialized)
+        domainEventsRepo.appendEvent(
+            {
+                eventType: 'SyncFailureEvent',
+                eventId: '13',
+                payload: '{}',
+                payloadVersion: 1,
+                clanTag: '#CLAN1',
+            },
+            [{ chatId: -1001, messageThreadId: 0, category: 'system', subscriptionId: 77 }],
+        );
+        const rec13 = repo.reconcileSyncRecoveryForDestination({
+            outageId: '13',
+            chatId: -1001,
+            messageThreadId: 0,
+            subscriptionId: 77,
+        });
+        expect(rec13).toEqual({
+            suppressedRecovery: true,
+            cancelledFailureNotifications: 0,
+            cancelledFailureDestinations: 1,
+        });
+        expect(domainEventsRepo.getPendingDestinations(10, now)).toEqual([]);
+
+        // 5) Paired SyncFailureEvent already 'sent': recovery is NOT suppressed and is returned by getPending
+        repo.enqueueIfAbsent('Fail 14', 'SyncFailureEvent', '14', -1001, 0);
+        const fail14 = mustExist(repo.getPending(10, now)[0], 'fail14');
+        expect(repo.claimForSending(fail14.id, now)).toBe(true);
+        expect(repo.markAsSent(fail14.id)).toBe(true);
+
+        const rec14 = repo.reconcileSyncRecoveryForDestination({
+            outageId: '14',
+            chatId: -1001,
+            messageThreadId: 0,
+        });
+        expect(rec14).toEqual({
+            suppressedRecovery: false,
+            cancelledFailureNotifications: 0,
+            cancelledFailureDestinations: 0,
+        });
+        repo.enqueueIfAbsent('Rec 14', 'SyncRecoveryEvent', '14', -1001, 0);
+        expect(repo.getPending(10, now).map((n) => n.messageText)).toEqual(['Rec 14']);
+
+        // 6) Different destination or standalone SyncRecoveryEvent (e.g. upgraded C++ DB without SyncFailureEvent row)
+        repo.enqueueIfAbsent('Rec 15 standalone', 'SyncRecoveryEvent', '15', -2002, 5);
+        expect(repo.getPending(10, now).map((n) => n.messageText)).toEqual([
+            'Rec 14',
+            'Rec 15 standalone',
+        ]);
     });
 });

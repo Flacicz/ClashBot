@@ -12,6 +12,7 @@ import {
     MigratorManager,
     NotificationRepo,
     RaidRepo,
+    SYNC_OUTAGE_RECOVERED_ERROR,
     SubscriptionRepo,
     TransactionManager,
     WarTypes,
@@ -61,6 +62,8 @@ interface NotificationRow {
     readonly part_index: number;
     readonly part_count: number;
     readonly status: string;
+    readonly last_error: string | null;
+    readonly claimed_at: number | null;
     readonly expires_at: number | null;
 }
 
@@ -92,6 +95,8 @@ function getAllNotificationRows(db: Database): NotificationRow[] {
                     part_index,
                     part_count,
                     status,
+                    last_error,
+                    claimed_at,
                     expires_at
              FROM notifications
              ORDER BY id;`,
@@ -596,7 +601,7 @@ describe('NotificationService & DomainEventMaterializer', () => {
                 type: APPLICATION_EVENT_TYPES.syncRecovery,
                 clanTag: CLAN_TAG,
                 serviceName: 'RaidService',
-                outageId: 301,
+                outageId: 300,
             },
             {
                 type: APPLICATION_EVENT_TYPES.warReminder,
@@ -1212,7 +1217,7 @@ describe('NotificationService & DomainEventMaterializer', () => {
                 type: APPLICATION_EVENT_TYPES.syncRecovery,
                 clanTag: CLAN_TAG,
                 serviceName: 'RaidService',
-                outageId: 704,
+                outageId: 705,
             },
             {
                 type: APPLICATION_EVENT_TYPES.warReminder,
@@ -2160,5 +2165,228 @@ describe('NotificationService & DomainEventMaterializer', () => {
         expect(raidParts.map((p) => p.message_text).join('\n')).toContain(
             'VeryLongRaidPlayerName_160 &lt;Cap&amp;&gt; 3/6',
         );
+    });
+
+    it('silently cancels paired SyncFailureEvent and SyncRecoveryEvent on materialization when failure is pending, sending, failed, or unmaterialized, and delivers recovery when failure was already sent', () => {
+        const ctx = setup();
+        const SECOND_MGMT_CHAT_ID = 2002;
+        ctx.subscriptionRepo.saveTelegramChat(SECOND_MGMT_CHAT_ID, 0, 'Second Management');
+        ctx.subscriptionRepo.subscribeToChat(SECOND_MGMT_CHAT_ID, 0, CLAN_TAG, 'management');
+
+        const now = 1_700_000_000;
+
+        // Scenario A: Outage 801 — Chat 2001 already received SyncFailureEvent ('sent'),
+        // while Chat 2002 still has SyncFailureEvent in 'pending'
+        const failure801: ApplicationEvent = {
+            type: APPLICATION_EVENT_TYPES.syncFailure,
+            clanTag: CLAN_TAG,
+            serviceName: 'ClanInfoService',
+            errorMsg: 'HTTP 503',
+            attempts: 3,
+            outageId: 801,
+        };
+        const recovery801: ApplicationEvent = {
+            type: APPLICATION_EVENT_TYPES.syncRecovery,
+            clanTag: CLAN_TAG,
+            serviceName: 'ClanInfoService',
+            outageId: 801,
+        };
+
+        ctx.recorder.recordAll([failure801]);
+        const failDests801 = ctx.domainEventsRepo.getPendingDestinations(20);
+        expect(failDests801).toHaveLength(2);
+        for (const dest of failDests801) {
+            ctx.domainEventsRepo.markMaterialized(dest.destinationId);
+            ctx.notificationService.materialize(failure801, dest);
+        }
+
+        // Deliver only Chat 2001's failure alert
+        const chat1Failure = getAllNotificationRows(ctx.db).find(
+            (r) => r.event_id === '801' && r.chat_id === MANAGEMENT_CHAT_ID,
+        );
+        expect(chat1Failure).toBeDefined();
+        if (chat1Failure !== undefined) {
+            expect(ctx.notificationRepo.claimForSending(chat1Failure.id, now)).toBe(true);
+            expect(ctx.notificationRepo.markAsSent(chat1Failure.id)).toBe(true);
+        }
+
+        // Materialize SyncRecoveryEvent for outage 801 for both chats
+        ctx.recorder.recordAll([recovery801]);
+        const recDests801 = ctx.domainEventsRepo.getPendingDestinations(20);
+        expect(recDests801).toHaveLength(2);
+        for (const dest of recDests801) {
+            ctx.domainEventsRepo.markMaterialized(dest.destinationId);
+            ctx.notificationService.materialize(recovery801, dest);
+            // Replay idempotency
+            ctx.notificationService.materialize(recovery801, dest);
+        }
+
+        const rows801 = getAllNotificationRows(ctx.db).filter((r) => r.event_id === '801');
+        expect(
+            rows801.map((r) => ({
+                chatId: r.chat_id,
+                eventType: r.event_type,
+                status: r.status,
+                lastError: r.last_error,
+            })),
+        ).toEqual([
+            {
+                chatId: MANAGEMENT_CHAT_ID,
+                eventType: NOTIFICATION_EVENT_TYPES.syncFailure,
+                status: 'sent',
+                lastError: null,
+            },
+            {
+                chatId: SECOND_MGMT_CHAT_ID,
+                eventType: NOTIFICATION_EVENT_TYPES.syncFailure,
+                status: 'cancelled',
+                lastError: SYNC_OUTAGE_RECOVERED_ERROR,
+            },
+            {
+                chatId: MANAGEMENT_CHAT_ID,
+                eventType: NOTIFICATION_EVENT_TYPES.syncRecovery,
+                status: 'pending',
+                lastError: null,
+            },
+            {
+                chatId: SECOND_MGMT_CHAT_ID,
+                eventType: NOTIFICATION_EVENT_TYPES.syncRecovery,
+                status: 'cancelled',
+                lastError: SYNC_OUTAGE_RECOVERED_ERROR,
+            },
+        ]);
+
+        // Scenario B: Outage 802 — Chat 2001 failure is 'sending', Chat 2002 failure is 'failed'
+        const failure802: ApplicationEvent = {
+            type: APPLICATION_EVENT_TYPES.syncFailure,
+            clanTag: CLAN_TAG,
+            serviceName: 'RaidService',
+            errorMsg: 'timeout',
+            attempts: 3,
+            outageId: 802,
+        };
+        const recovery802: ApplicationEvent = {
+            type: APPLICATION_EVENT_TYPES.syncRecovery,
+            clanTag: CLAN_TAG,
+            serviceName: 'RaidService',
+            outageId: 802,
+        };
+
+        ctx.recorder.recordAll([failure802]);
+        for (const dest of ctx.domainEventsRepo.getPendingDestinations(20)) {
+            ctx.domainEventsRepo.markMaterialized(dest.destinationId);
+            ctx.notificationService.materialize(failure802, dest);
+        }
+
+        const rows802Before = getAllNotificationRows(ctx.db).filter((r) => r.event_id === '802');
+        const fail802Chat1 = rows802Before.find((r) => r.chat_id === MANAGEMENT_CHAT_ID);
+        const fail802Chat2 = rows802Before.find((r) => r.chat_id === SECOND_MGMT_CHAT_ID);
+        expect(fail802Chat1).toBeDefined();
+        expect(fail802Chat2).toBeDefined();
+        if (fail802Chat1 !== undefined && fail802Chat2 !== undefined) {
+            expect(ctx.notificationRepo.claimForSending(fail802Chat1.id, now)).toBe(true);
+            expect(ctx.notificationRepo.claimForSending(fail802Chat2.id, now)).toBe(true);
+            expect(ctx.notificationRepo.markAsFailed(fail802Chat2.id, 'HTTP 500')).toBe(true);
+        }
+
+        ctx.recorder.recordAll([recovery802]);
+        for (const dest of ctx.domainEventsRepo.getPendingDestinations(20)) {
+            ctx.domainEventsRepo.markMaterialized(dest.destinationId);
+            ctx.notificationService.materialize(recovery802, dest);
+        }
+
+        const rows802After = getAllNotificationRows(ctx.db).filter((r) => r.event_id === '802');
+        expect(rows802After).toHaveLength(4);
+        for (const row of rows802After) {
+            expect(row.status).toBe('cancelled');
+            expect(row.claimed_at).toBeNull();
+            expect(row.last_error).toBe(SYNC_OUTAGE_RECOVERED_ERROR);
+        }
+
+        // Scenario C: Outage 803 — SyncFailureEvent is still pending in domain_event_destinations
+        // when SyncRecoveryEvent materializes first -> pending failure destination is cancelled too
+        const failure803: ApplicationEvent = {
+            type: APPLICATION_EVENT_TYPES.syncFailure,
+            clanTag: CLAN_TAG,
+            serviceName: 'ClanwarService',
+            errorMsg: 'HTTP 502',
+            attempts: 3,
+            outageId: 803,
+        };
+        const recovery803: ApplicationEvent = {
+            type: APPLICATION_EVENT_TYPES.syncRecovery,
+            clanTag: CLAN_TAG,
+            serviceName: 'ClanwarService',
+            outageId: 803,
+        };
+        ctx.recorder.recordAll([failure803, recovery803]);
+        const recDests803 = ctx.domainEventsRepo
+            .getPendingDestinations(20)
+            .filter((d) => d.eventType === APPLICATION_EVENT_TYPES.syncRecovery);
+        expect(recDests803).toHaveLength(2);
+        for (const dest of recDests803) {
+            ctx.domainEventsRepo.markMaterialized(dest.destinationId);
+            ctx.notificationService.materialize(recovery803, dest);
+        }
+        // Unmaterialized SyncFailureEvent destinations for 803 must now be cancelled
+        expect(ctx.domainEventsRepo.getPendingDestinations(20)).toEqual([]);
+        const rows803 = getAllNotificationRows(ctx.db).filter((r) => r.event_id === '803');
+        expect(rows803).toHaveLength(2);
+        expect(rows803.every((r) => r.status === 'cancelled')).toBe(true);
+    });
+
+    it('applies Option A cancellation on legacy NotificationService.handle path as well', () => {
+        const ctx = setup();
+        const now = 1_700_000_000;
+
+        // Outage 901: failure still pending -> recovery cancels both
+        ctx.notificationService.handle({
+            type: APPLICATION_EVENT_TYPES.syncFailure,
+            clanTag: CLAN_TAG,
+            serviceName: 'ClanInfoService',
+            errorMsg: 'HTTP 503',
+            attempts: 3,
+            outageId: 901,
+        });
+        ctx.notificationService.handle({
+            type: APPLICATION_EVENT_TYPES.syncRecovery,
+            clanTag: CLAN_TAG,
+            serviceName: 'ClanInfoService',
+            outageId: 901,
+        });
+
+        const rows901 = getAllNotificationRows(ctx.db).filter((r) => r.event_id === '901');
+        expect(rows901).toHaveLength(2);
+        expect(rows901.every((r) => r.status === 'cancelled')).toBe(true);
+
+        // Outage 902: failure already sent -> recovery enqueued as pending
+        ctx.notificationService.handle({
+            type: APPLICATION_EVENT_TYPES.syncFailure,
+            clanTag: CLAN_TAG,
+            serviceName: 'ClanInfoService',
+            errorMsg: 'HTTP 503',
+            attempts: 3,
+            outageId: 902,
+        });
+        const fail902 = getAllNotificationRows(ctx.db).find(
+            (r) => r.event_id === '902' && r.event_type === NOTIFICATION_EVENT_TYPES.syncFailure,
+        );
+        expect(fail902).toBeDefined();
+        if (fail902 !== undefined) {
+            expect(ctx.notificationRepo.claimForSending(fail902.id, now)).toBe(true);
+            expect(ctx.notificationRepo.markAsSent(fail902.id)).toBe(true);
+        }
+
+        ctx.notificationService.handle({
+            type: APPLICATION_EVENT_TYPES.syncRecovery,
+            clanTag: CLAN_TAG,
+            serviceName: 'ClanInfoService',
+            outageId: 902,
+        });
+
+        const rec902 = getAllNotificationRows(ctx.db).find(
+            (r) => r.event_id === '902' && r.event_type === NOTIFICATION_EVENT_TYPES.syncRecovery,
+        );
+        expect(rec902?.status).toBe('pending');
     });
 });

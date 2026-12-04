@@ -29,10 +29,11 @@
    при успехе будит `NotificationWorker`.
 4. `NotificationWorker` восстанавливает зависшие `'sending'`-записи (при старте — все, перед батчем — по TTL
    `claimTtlSeconds = 60`), отменяет просроченные `pending`-напоминания (`expires_at <= now` → `'cancelled'`,
-   `last_error = 'notification expired'`), читает актуальные `pending`-уведомления из outbox `notifications`, атомарно
-   захватывает каждую запись в статус `'sending'` с `claimed_at` до внешнего HTTP-вызова, отправляет HTML-текст через
-   `TelegramGateway` и завершает запись из `'sending'` в `sent`, `pending` (reschedule), `cancelled` (если подписка
-   отменена или истёк `expires_at` до следующей попытки) или `failed`.
+   `last_error = 'notification expired'`) и пары `SyncFailureEvent` / `SyncRecoveryEvent`, у которых сбой ещё не был
+   доставлен, читает актуальные `pending`-уведомления из outbox `notifications` в справедливом round-robin порядке по
+   назначениям `(chat_id, message_thread_id)`, атомарно захватывает каждую запись в статус `'sending'` с `claimed_at` до
+   внешнего HTTP-вызова, отправляет HTML-текст через `TelegramGateway` и завершает запись из `'sending'` в `sent`,
+   `pending` (reschedule), `cancelled` (если подписка отменена или истёк `expires_at` до следующей попытки) или `failed`.
 
 Legacy-метод `NotificationService.handle` сохраняется для обратной совместимости (пишет в `notifications` напрямую с
 `domain_event_destination_id = NULL`), но в основном runtime-потоке не используется.
@@ -319,16 +320,34 @@ order_num ASC`) с нормализованными позициями (`ROW_NUM
 2. `NotificationRepo.enqueueDomainEventIfAbsent` дедуплицирует строки outbox по
    `(domain_event_destination_id, event_type, event_id, part_index)` для каждой части `1..N` (`part_count = N`). Повторная
    материализация одного получателя не создаёт дубли ни для одной части.
-3. **Строгий порядок доставки частей (`1 → 2 → ... → N`)**: `NotificationRepo.getPending` возвращает часть `part_index = K`
+3. **Fairness между чатами и темами форума**: `NotificationRepo.getPending` выбирает пачку `pending`-уведомлений в
+   справедливом round-robin порядке по Telegram-назначениям `(chat_id, message_thread_id)` через оконную функцию
+   `ROW_NUMBER() OVER (PARTITION BY chat_id, message_thread_id ORDER BY created_at, id)` с итоговой сортировкой
+   `ORDER BY rn, created_at, id LIMIT ?`. Один проблемный или активный чат (либо отдельная тема форума) не монополизирует
+   пачку и не задерживает доставку другим назначениям, при этом внутри каждого назначения сохраняется FIFO-порядок.
+4. **Строгий порядок доставки частей (`1 → 2 → ... → N`)**: `NotificationRepo.getPending` возвращает часть `part_index = K`
    только после того, как все предыдущие части (`part_index < K`) этого же уведомления перешли в статус `'sent'`. Пока
    предыдущая часть находится в `'pending'` (включая ожидание ретрая) или в `'sending'`, последующие части ждут её успешной
    отправки (не блокируя уведомления других чатов и событий), а уже отправленные части (`part < K`) не дублируются при
    восстановлении.
-4. **Каскадный `'failed'`**: при переходе захваченной (`'sending'`) части `part K` в терминальный статус `'failed'`
+5. **Пара `SyncFailureEvent` / `SyncRecoveryEvent` (тихая отмена недоставленного сбоя)**: при материализации/постановке
+   `SyncRecoveryEvent` (`NotificationService.materialize` / `handle`) и перед выборкой пачки в `NotificationWorker.processPending`
+   (`NotificationRepo.reconcileSyncRecoveryForDestination` / `cancelSupersededSyncOutagePairs`) проверяется состояние
+   парного `SyncFailureEvent` того же `outage_id` и того же назначения `(chat_id, message_thread_id)` (либо той же
+   подписки `subscription_id`):
+   - если парный `SyncFailureEvent` всё ещё не доставлен (`pending`, `sending` или `failed` в `notifications`, либо
+     нематериализованный `pending` в `domain_event_destinations`), **оба уведомления тихо отменяются** (`status = 'cancelled'`,
+     `claimed_at = NULL`, `next_attempt_at = NULL`, `last_error = 'superseded by sync recovery'`), чтобы не шуметь о
+     кратковременном сбое и не отправлять восстановление без предварительного предупреждения;
+   - `NotificationRepo.getPending` дополнительно гарантирует, что `SyncRecoveryEvent` не может быть выбран в обход
+     недоставленного парного `SyncFailureEvent`;
+   - если парный `SyncFailureEvent` уже перешёл в `'sent'` (либо отсутствует в исторической БД до апгрейда),
+     `SyncRecoveryEvent` доставляется в обычном порядке. Правило применяется независимо для каждого Telegram-назначения.
+6. **Каскадный `'failed'`**: при переходе захваченной (`'sending'`) части `part K` в терминальный статус `'failed'`
    (перманентная ошибка Telegram или исчерпание попыток ретрая) `NotificationRepo.markAsFailed` в одной транзакции сбрасывает
    `claimed_at = NULL` и переводит все оставшиеся `pending`-части (`part_index > K`) того же уведомления в `'failed'`,
    исключая накопление «вечных» `pending`-сирот.
-5. Гарантия доставки — **at-least-once**: это осознанный компромисс outbox-доставки. Если процесс упадёт или произойдёт
+7. Гарантия доставки — **at-least-once**: это осознанный компромисс outbox-доставки. Если процесс упадёт или произойдёт
    сбой БД после успешного ответа Telegram API `sendMessage`, но до вызова `markAsSent`, запись останется в статусе
    `'sending'`. При перезапуске воркера или по истечении TTL захвата (`claimTtlSeconds`, по умолчанию `60` секунд)
    восстановление вернёт её в `'pending'` (если подписка всё ещё активна) и уведомление будет отправлено повторно.

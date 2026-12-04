@@ -63,6 +63,7 @@ export {
     DEFAULT_PENDING_NOTIFICATIONS_LIMIT,
     NOTIFICATION_EXPIRED_ERROR,
     NotificationRepo,
+    SYNC_OUTAGE_RECOVERED_ERROR,
     type ClaimReleaseOutcome,
     type FailedNotificationRecord,
     type FailedNotificationSkipReason,
@@ -75,6 +76,9 @@ export {
     type PendingNotification,
     type RequeueFailedOptions,
     type RequeueFailedResult,
+    type SupersededSyncOutageBatchResult,
+    type SyncOutagePairCancellationResult,
+    type SyncRecoveryDestinationParams,
 } from './notificationRepo.js';
 export {
     RaidRepo,
