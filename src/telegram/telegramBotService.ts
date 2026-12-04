@@ -1,22 +1,13 @@
-import { Bot, type BotConfig, type Context, GrammyError, HttpError } from 'grammy';
-import type {
-    BotCommand as GrammyBotCommand,
-    Chat,
-    ChatMemberUpdated,
-    InlineKeyboardMarkup as GrammyInlineKeyboardMarkup,
-    Message,
-    Update,
-} from 'grammy/types';
+import { Bot, type BotConfig, type Context } from 'grammy';
+import type { BotCommand as GrammyBotCommand, Chat, Message, Update } from 'grammy/types';
 
 import { isCocApiError } from '../api/errors.js';
 import type { ClashOfClansApi, CompleteClanData } from '../api/models.js';
 import { SystemClock, type Clock } from '../common/clock.js';
-import { DatabaseError, isAbortError, ValidationError } from '../common/errors.js';
+import { DatabaseError, ValidationError } from '../common/errors.js';
 import { escapeHtml } from '../common/formatUtils.js';
 import { DEFAULT_MAX_TRACKED_CLANS } from '../config/configSchema.js';
 import {
-    extractSqliteCode,
-    isSqliteBusyError,
     type ClansRepo,
     type ClanSubscriptionSummary,
     type ClanwarRepo,
@@ -37,7 +28,6 @@ import {
 } from '../models/subscription.js';
 import type { WakeableClanManager } from '../services/clanManager.js';
 import {
-    type DisableSubscriptionsResult,
     type TelegramDestinationLifecycle,
     TelegramSubscriptionLifecycle,
 } from '../services/telegramSubscriptionLifecycle.js';
@@ -48,6 +38,8 @@ import {
     parseCallbackContext,
     parseKnownCallbackData,
 } from './callbackData.js';
+import { ChatAccessGuard } from './chatAccessGuard.js';
+import { ChatLifecycleHandler } from './chatLifecycleHandler.js';
 import {
     CLAN_RELIABILITY_FORBIDDEN_TEXT,
     formatClanCardView,
@@ -126,7 +118,30 @@ import {
     type ViewCommandName,
 } from './viewCommon.js';
 import { formatCwlView, loadCwlViewData } from './cwlView.js';
+import { TelegramApiAdapter } from './telegramApiAdapter.js';
+import {
+    DEFAULT_UPDATE_RETRY_BASE_DELAY_MS,
+    DEFAULT_UPDATE_RETRY_JITTER_RATIO,
+    DEFAULT_UPDATE_RETRY_MAX_ATTEMPTS,
+    DEFAULT_UPDATE_RETRY_MAX_DELAY_MS,
+    isTransientSqliteError,
+    resolveUpdateRetryConfig,
+    TEMPORARY_CALLBACK_ERROR_TEXT,
+    TEMPORARY_UPDATE_ERROR_TEXT,
+    type UpdateRetryOptions,
+    UpdateRetryRunner,
+} from './updateRetryRunner.js';
 import { formatWarView, loadWarViewData } from './warView.js';
+
+export {
+    DEFAULT_UPDATE_RETRY_BASE_DELAY_MS,
+    DEFAULT_UPDATE_RETRY_JITTER_RATIO,
+    DEFAULT_UPDATE_RETRY_MAX_ATTEMPTS,
+    DEFAULT_UPDATE_RETRY_MAX_DELAY_MS,
+    TEMPORARY_CALLBACK_ERROR_TEXT,
+    TEMPORARY_UPDATE_ERROR_TEXT,
+    type UpdateRetryOptions,
+};
 
 export const TELEGRAM_BOT_ALLOWED_UPDATES = [
     'message',
@@ -136,14 +151,6 @@ export const TELEGRAM_BOT_ALLOWED_UPDATES = [
 export const DEFAULT_POLLING_TIMEOUT_SECONDS = 2;
 export const DEFAULT_STOP_CONFIRMATION_TIMEOUT_MS = 2_000;
 export const DEFAULT_MAX_CLANS_PER_DESTINATION = 5;
-export const DEFAULT_UPDATE_RETRY_MAX_ATTEMPTS = 3;
-export const DEFAULT_UPDATE_RETRY_BASE_DELAY_MS = 250;
-export const DEFAULT_UPDATE_RETRY_MAX_DELAY_MS = 5_000;
-export const DEFAULT_UPDATE_RETRY_JITTER_RATIO = 0.25;
-export const TEMPORARY_UPDATE_ERROR_TEXT =
-    'Временная ошибка при обработке команды. Попробуйте ещё раз позже.';
-export const TEMPORARY_CALLBACK_ERROR_TEXT =
-    'Временная ошибка при обработке запроса. Попробуйте ещё раз позже.';
 export const GUIDES_UNAVAILABLE_TEXT =
     'Раздел «Гайды по атакам» временно недоступен. Попробуйте позже.';
 export const GUIDE_NOT_FOUND_TEXT = 'Гайд не найден или недоступен для выбранной ратуши.';
@@ -211,18 +218,8 @@ const SETTINGS_ONLY_ADMIN_TEXT = 'Только администратор гру
 const SETTINGS_ONLY_OWNER_TEXT = 'Только владелец чата может изменять настройки подписки.';
 const SETTINGS_LOAD_ERROR_TEXT = 'Не удалось загрузить настройки. Попробуйте ещё раз позже.';
 const SETTINGS_UPDATE_ERROR_TEXT = 'Не удалось обновить настройки. Попробуйте ещё раз позже.';
-const PERMISSION_CHECK_ERROR_TEXT =
-    'Не удалось проверить права пользователя. Попробуйте ещё раз позже.';
 
 export type ClanLookupApiClient = Pick<ClashOfClansApi, 'getCompleteClanData'>;
-
-export interface UpdateRetryOptions {
-    readonly maxAttempts?: number;
-    readonly baseDelayMs?: number;
-    readonly maxDelayMs?: number;
-    readonly jitterRatio?: number;
-    readonly random?: () => number;
-}
 
 export interface TelegramBotServiceDependencies {
     readonly telegramToken: string;
@@ -250,7 +247,6 @@ export interface TelegramBotServiceDependencies {
     readonly updateRetry?: UpdateRetryOptions;
 }
 
-type GrammyAbortSignal = Parameters<Context['api']['getChatMember']>[2];
 type ClanSubscriptionCommand = Extract<BotCommand, { readonly kind: 'link' | 'unlink' }>;
 type ViewBotCommand = Extract<BotCommand, { readonly kind: 'view' }>;
 type ViewCallbackData = Extract<
@@ -322,15 +318,6 @@ type LinkClanOutcome =
           readonly clanName: string;
       };
 
-type TransientUpdateErrorReason =
-    'sqlite_busy' | 'telegram_network' | 'telegram_rate_limit' | 'telegram_5xx';
-
-interface TransientUpdateErrorInfo {
-    readonly reason: TransientUpdateErrorReason;
-    readonly statusCode?: number;
-    readonly retryAfterMs?: number;
-}
-
 interface UpdateExecutionState {
     userCommandTarget?: {
         readonly chatId: number;
@@ -361,50 +348,6 @@ function assertPositiveInteger(value: number, name: string): number {
     return value;
 }
 
-function assertNonNegativeFiniteNumber(value: number, name: string): number {
-    if (!Number.isFinite(value) || value < 0) {
-        throw new ValidationError(
-            `TelegramBotService ${name} must be a non-negative finite number, got ${String(value)}`,
-            { context: { [name]: value } },
-        );
-    }
-    return value;
-}
-
-function assertJitterRatio(value: number): number {
-    if (!Number.isFinite(value) || value < 0 || value > 1) {
-        throw new ValidationError(
-            `TelegramBotService updateRetry.jitterRatio must be in [0, 1], got ${String(value)}`,
-            { context: { jitterRatio: value } },
-        );
-    }
-    return value;
-}
-
-const SQLITE_LOCK_MESSAGE_PATTERN =
-    /\b(?:sqlite_busy|sqlite_locked)\b|database (?:is|table is) locked/i;
-
-function isTransientSqliteError(error: unknown): boolean {
-    if (isSqliteBusyError(error)) {
-        return true;
-    }
-
-    const sqliteCode = extractSqliteCode(error);
-    if (sqliteCode === 'SQLITE_LOCKED' || (sqliteCode?.startsWith('SQLITE_LOCKED_') ?? false)) {
-        return true;
-    }
-
-    if (
-        error instanceof DatabaseError &&
-        error.sqliteCode === undefined &&
-        SQLITE_LOCK_MESSAGE_PATTERN.test(error.message)
-    ) {
-        return true;
-    }
-
-    return false;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null;
 }
@@ -422,71 +365,6 @@ function extractValidSenderId(from: unknown): number | null {
         return null;
     }
     return typeof from.id === 'number' && Number.isSafeInteger(from.id) ? from.id : null;
-}
-
-function hasValidMyChatMemberPayload(update: unknown): update is ChatMemberUpdated {
-    if (!isRecord(update)) {
-        return false;
-    }
-    const chat = update.chat;
-    const newMember = update.new_chat_member;
-    return (
-        isRecord(chat) &&
-        typeof chat.id === 'number' &&
-        Number.isSafeInteger(chat.id) &&
-        isRecord(newMember) &&
-        typeof newMember.status === 'string'
-    );
-}
-
-function extractOldChatMemberStatus(update: unknown): string {
-    if (!isRecord(update)) {
-        return 'unknown';
-    }
-    const oldMember = update.old_chat_member;
-    return isRecord(oldMember) && typeof oldMember.status === 'string'
-        ? oldMember.status
-        : 'unknown';
-}
-
-function extractGrammyRetryAfterMs(error: GrammyError): number | undefined {
-    const parameters: unknown = error.parameters;
-    if (!isRecord(parameters)) {
-        return undefined;
-    }
-    const retryAfterSeconds = parameters.retry_after;
-    if (
-        typeof retryAfterSeconds !== 'number' ||
-        !Number.isFinite(retryAfterSeconds) ||
-        retryAfterSeconds <= 0
-    ) {
-        return undefined;
-    }
-    return Math.ceil(retryAfterSeconds * 1_000);
-}
-
-function isMessageNotModifiedError(error: unknown): boolean {
-    return (
-        error instanceof GrammyError &&
-        error.error_code === 400 &&
-        error.description.toLowerCase().includes('message is not modified')
-    );
-}
-
-function toGrammyAbortSignal(signal: AbortSignal | undefined): GrammyAbortSignal {
-    // grammY types reference the legacy abort-controller package, while Node.js 24 native AbortSignal is runtime-compatible.
-    return signal as unknown as GrammyAbortSignal;
-}
-
-function toGrammyReplyMarkup(markup: InlineKeyboardMarkup): GrammyInlineKeyboardMarkup {
-    return {
-        inline_keyboard: markup.inline_keyboard.map((row) =>
-            row.map((button) => ({
-                text: button.text,
-                callback_data: button.callback_data,
-            })),
-        ),
-    };
 }
 
 function resolveChatTitle(chat: Chat): string {
@@ -526,7 +404,6 @@ export class TelegramBotService {
     private readonly domainEventsRepo: DomainEventsRepo;
     private readonly notificationRepo?: NotificationRepo;
     private readonly transactionManager: TransactionManager;
-    private readonly destinationLifecycle?: TelegramDestinationLifecycle;
     private readonly cocApiClient?: ClanLookupApiClient;
     private readonly clanManager?: WakeableClanManager;
     private readonly clock: Clock;
@@ -535,12 +412,10 @@ export class TelegramBotService {
     private readonly commandRateLimiter: CommandRateLimiter;
     private readonly logger: Logger;
     private readonly pollingTimeoutSeconds: number;
-    private readonly stopConfirmationTimeoutMs: number;
-    private readonly updateRetryMaxAttempts: number;
-    private readonly updateRetryBaseDelayMs: number;
-    private readonly updateRetryMaxDelayMs: number;
-    private readonly updateRetryJitterRatio: number;
-    private readonly updateRetryRandom: () => number;
+    private readonly apiAdapter: TelegramApiAdapter;
+    private readonly updateRetryRunner: UpdateRetryRunner;
+    private readonly chatAccessGuard: ChatAccessGuard;
+    private readonly chatLifecycleHandler: ChatLifecycleHandler;
     private activeSignal: AbortSignal | undefined;
 
     constructor(deps: TelegramBotServiceDependencies) {
@@ -564,10 +439,11 @@ export class TelegramBotService {
             this.notificationRepo = deps.notificationRepo;
         }
         this.transactionManager = deps.transactionManager;
+        let destinationLifecycle: TelegramDestinationLifecycle | undefined;
         if (deps.destinationLifecycle !== undefined) {
-            this.destinationLifecycle = deps.destinationLifecycle;
+            destinationLifecycle = deps.destinationLifecycle;
         } else if (deps.notificationRepo !== undefined) {
-            this.destinationLifecycle = new TelegramSubscriptionLifecycle({
+            destinationLifecycle = new TelegramSubscriptionLifecycle({
                 transactionManager: deps.transactionManager,
                 clansRepo: deps.clansRepo,
                 subscriptionRepo: deps.subscriptionRepo,
@@ -594,36 +470,9 @@ export class TelegramBotService {
             deps.commandRateLimiter ?? new CommandRateLimiter({ clock: this.clock });
         this.logger = deps.logger ?? createLogger({ name: 'TelegramBotService' });
         this.pollingTimeoutSeconds = deps.pollingTimeoutSeconds ?? DEFAULT_POLLING_TIMEOUT_SECONDS;
-        this.stopConfirmationTimeoutMs =
+        const stopConfirmationTimeoutMs =
             deps.stopConfirmationTimeoutMs ?? DEFAULT_STOP_CONFIRMATION_TIMEOUT_MS;
-        this.updateRetryMaxAttempts = assertPositiveInteger(
-            deps.updateRetry?.maxAttempts ?? DEFAULT_UPDATE_RETRY_MAX_ATTEMPTS,
-            'updateRetry.maxAttempts',
-        );
-        this.updateRetryBaseDelayMs = assertNonNegativeFiniteNumber(
-            deps.updateRetry?.baseDelayMs ?? DEFAULT_UPDATE_RETRY_BASE_DELAY_MS,
-            'updateRetry.baseDelayMs',
-        );
-        this.updateRetryMaxDelayMs = assertNonNegativeFiniteNumber(
-            deps.updateRetry?.maxDelayMs ??
-                Math.max(DEFAULT_UPDATE_RETRY_MAX_DELAY_MS, this.updateRetryBaseDelayMs),
-            'updateRetry.maxDelayMs',
-        );
-        if (this.updateRetryMaxDelayMs < this.updateRetryBaseDelayMs) {
-            throw new ValidationError(
-                `TelegramBotService updateRetry.maxDelayMs (${String(this.updateRetryMaxDelayMs)}) must not be less than updateRetry.baseDelayMs (${String(this.updateRetryBaseDelayMs)})`,
-                {
-                    context: {
-                        baseDelayMs: this.updateRetryBaseDelayMs,
-                        maxDelayMs: this.updateRetryMaxDelayMs,
-                    },
-                },
-            );
-        }
-        this.updateRetryJitterRatio = assertJitterRatio(
-            deps.updateRetry?.jitterRatio ?? DEFAULT_UPDATE_RETRY_JITTER_RATIO,
-        );
-        this.updateRetryRandom = deps.updateRetry?.random ?? Math.random;
+        const updateRetryConfig = resolveUpdateRetryConfig(deps.updateRetry);
 
         const defaultRequestTimeoutSeconds = Math.max(10, this.pollingTimeoutSeconds + 5);
         const mergedBotConfig: BotConfig<Context> = {
@@ -635,7 +484,42 @@ export class TelegramBotService {
         };
 
         this.bot = new Bot(deps.telegramToken, mergedBotConfig);
-        this.installTransportGuards();
+        const getSignal = (): AbortSignal | undefined => this.activeSignal;
+        this.apiAdapter = new TelegramApiAdapter({
+            bot: this.bot,
+            logger: this.logger,
+            stopConfirmationTimeoutMs,
+            metadata: {
+                commands: TELEGRAM_BOT_COMMANDS,
+                description: TELEGRAM_BOT_DESCRIPTION,
+                shortDescription: TELEGRAM_BOT_SHORT_DESCRIPTION,
+            },
+            getSignal,
+        });
+        this.updateRetryRunner = new UpdateRetryRunner({
+            clock: this.clock,
+            logger: this.logger,
+            apiAdapter: this.apiAdapter,
+            getSignal,
+            config: updateRetryConfig,
+        });
+        this.chatAccessGuard = new ChatAccessGuard({
+            logger: this.logger,
+            apiAdapter: this.apiAdapter,
+            getSignal,
+            isTransientError: (error: unknown) =>
+                this.updateRetryRunner.classifyTransientUpdateError(error) !== null,
+        });
+        this.chatLifecycleHandler = new ChatLifecycleHandler({
+            clansRepo: this.clansRepo,
+            subscriptionRepo: this.subscriptionRepo,
+            domainEventsRepo: this.domainEventsRepo,
+            transactionManager: this.transactionManager,
+            ...(destinationLifecycle !== undefined ? { destinationLifecycle } : {}),
+            logger: this.logger,
+        });
+
+        this.apiAdapter.installTransportGuards();
         this.registerHandlers();
     }
 
@@ -673,7 +557,7 @@ export class TelegramBotService {
         signal?.addEventListener('abort', onAbort, { once: true });
 
         try {
-            await this.syncBotMetadata(signal);
+            await this.apiAdapter.syncBotMetadata(signal);
             if (signal?.aborted) {
                 return;
             }
@@ -689,7 +573,7 @@ export class TelegramBotService {
                 },
             });
         } catch (error: unknown) {
-            if (signal?.aborted || this.isCancelledError(error)) {
+            if (signal?.aborted || this.apiAdapter.isCancelledError(error)) {
                 this.logger.info('TelegramBotService polling cancelled during shutdown');
                 return;
             }
@@ -718,95 +602,9 @@ export class TelegramBotService {
         }
     }
 
-    private async syncBotMetadata(signal?: AbortSignal): Promise<void> {
-        const metadataTasks: readonly {
-            readonly method: 'setMyCommands' | 'setMyDescription' | 'setMyShortDescription';
-            readonly run: () => Promise<unknown>;
-        }[] = [
-            {
-                method: 'setMyCommands',
-                run: () =>
-                    this.bot.api.setMyCommands(
-                        [...TELEGRAM_BOT_COMMANDS],
-                        undefined,
-                        toGrammyAbortSignal(signal),
-                    ),
-            },
-            {
-                method: 'setMyDescription',
-                run: () =>
-                    this.bot.api.setMyDescription(
-                        TELEGRAM_BOT_DESCRIPTION,
-                        undefined,
-                        toGrammyAbortSignal(signal),
-                    ),
-            },
-            {
-                method: 'setMyShortDescription',
-                run: () =>
-                    this.bot.api.setMyShortDescription(
-                        TELEGRAM_BOT_SHORT_DESCRIPTION,
-                        undefined,
-                        toGrammyAbortSignal(signal),
-                    ),
-            },
-        ];
-
-        for (const task of metadataTasks) {
-            if (signal?.aborted) {
-                return;
-            }
-            try {
-                await task.run();
-            } catch (error: unknown) {
-                if (signal?.aborted || this.isCancelledError(error)) {
-                    return;
-                }
-                this.logger.warn(
-                    { err: error, method: task.method },
-                    'Failed to sync Telegram bot metadata on startup',
-                );
-            }
-        }
-    }
-
-    private installTransportGuards(): void {
-        this.bot.api.config.use(async (prev, method, payload, signal) => {
-            const effectiveSignal =
-                method === 'getUpdates' && signal === undefined && !this.bot.isRunning()
-                    ? toGrammyAbortSignal(AbortSignal.timeout(this.stopConfirmationTimeoutMs))
-                    : signal;
-
-            try {
-                const response = await prev(method, payload, effectiveSignal);
-                if (method === 'getUpdates' && !response.ok && this.bot.isRunning()) {
-                    this.logger.error(
-                        {
-                            method,
-                            errorCode: response.error_code,
-                            description: response.description,
-                        },
-                        'Telegram getUpdates returned API error',
-                    );
-                }
-                return response;
-            } catch (error: unknown) {
-                if (
-                    method === 'getUpdates' &&
-                    this.bot.isRunning() &&
-                    !this.isCancelledError(error) &&
-                    !effectiveSignal?.aborted
-                ) {
-                    this.logger.error({ err: error, method }, 'Telegram getUpdates request failed');
-                }
-                throw error;
-            }
-        });
-    }
-
     private registerHandlers(): void {
         this.bot.catch((botError) => {
-            if (this.isCancelledError(botError.error)) {
+            if (this.apiAdapter.isCancelledError(botError.error)) {
                 this.logger.info(
                     { updateId: botError.ctx.update.update_id },
                     'Update processing cancelled during shutdown',
@@ -825,11 +623,12 @@ export class TelegramBotService {
                 return;
             }
             const state: UpdateExecutionState = {};
-            await this.executeUpdateWithRetry({
+            await this.updateRetryRunner.executeUpdateWithRetry({
                 updateId: ctx.update.update_id,
                 updateType: 'message',
                 run: () => this.handleMessage(ctx.api, ctx.message, ctx.me.username, state),
-                onExhausted: () => this.sendBestEffortMessageError(ctx.api, state),
+                onExhausted: () =>
+                    this.updateRetryRunner.sendBestEffortMessageError(ctx.api, state),
             });
         });
 
@@ -838,11 +637,12 @@ export class TelegramBotService {
                 return;
             }
             const state: UpdateExecutionState = {};
-            await this.executeUpdateWithRetry({
+            await this.updateRetryRunner.executeUpdateWithRetry({
                 updateId: ctx.update.update_id,
                 updateType: 'callback_query',
                 run: () => this.handleCallbackQuery(ctx.api, ctx.callbackQuery, state),
-                onExhausted: () => this.sendBestEffortCallbackError(ctx.api, state),
+                onExhausted: () =>
+                    this.updateRetryRunner.sendBestEffortCallbackError(ctx.api, state),
             });
         });
 
@@ -850,324 +650,15 @@ export class TelegramBotService {
             if (this.activeSignal?.aborted) {
                 return;
             }
-            await this.executeUpdateWithRetry({
+            await this.updateRetryRunner.executeUpdateWithRetry({
                 updateId: ctx.update.update_id,
                 updateType: 'my_chat_member',
                 run: () => {
-                    this.handleMyChatMember(ctx.myChatMember);
+                    this.chatLifecycleHandler.handleMyChatMember(ctx.myChatMember);
                     return Promise.resolve();
                 },
             });
         });
-    }
-
-    private isCancelledError(error: unknown): boolean {
-        if (this.activeSignal?.aborted) {
-            return true;
-        }
-        if (isAbortError(error)) {
-            return true;
-        }
-        if (error instanceof HttpError && isAbortError(error.error)) {
-            return true;
-        }
-        if (error instanceof Error && error.cause !== undefined && isAbortError(error.cause)) {
-            return true;
-        }
-        return false;
-    }
-
-    private classifyTransientUpdateError(error: unknown): TransientUpdateErrorInfo | null {
-        if (this.isCancelledError(error)) {
-            return null;
-        }
-
-        if (isTransientSqliteError(error)) {
-            return { reason: 'sqlite_busy' };
-        }
-
-        if (error instanceof HttpError) {
-            return { reason: 'telegram_network' };
-        }
-
-        if (error instanceof GrammyError) {
-            const statusCode =
-                typeof error.error_code === 'number' && Number.isInteger(error.error_code)
-                    ? error.error_code
-                    : undefined;
-            const retryAfterMs = extractGrammyRetryAfterMs(error);
-
-            if (statusCode === 429 || retryAfterMs !== undefined) {
-                return {
-                    reason: 'telegram_rate_limit',
-                    statusCode: 429,
-                    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-                };
-            }
-
-            if (statusCode !== undefined && statusCode >= 500 && statusCode <= 599) {
-                return {
-                    reason: 'telegram_5xx',
-                    statusCode,
-                };
-            }
-        }
-
-        return null;
-    }
-
-    private computeUpdateRetryDelayMs(attempt: number, retryAfterMs?: number): number {
-        const exponentialBaseMs = Math.min(
-            this.updateRetryMaxDelayMs,
-            this.updateRetryBaseDelayMs * 2 ** (attempt - 1),
-        );
-        const rawRandom = this.updateRetryRandom();
-        const clampedRandom = Number.isFinite(rawRandom) ? Math.min(1, Math.max(0, rawRandom)) : 0;
-        const jitterMs = Math.round(
-            exponentialBaseMs * this.updateRetryJitterRatio * clampedRandom,
-        );
-        const backoffMs = exponentialBaseMs + jitterMs;
-
-        if (retryAfterMs !== undefined) {
-            return Math.max(backoffMs, retryAfterMs);
-        }
-
-        return backoffMs;
-    }
-
-    private async executeUpdateWithRetry(params: {
-        readonly updateId: number;
-        readonly updateType: 'message' | 'callback_query' | 'my_chat_member';
-        readonly run: () => Promise<void>;
-        readonly onExhausted?: () => Promise<void>;
-    }): Promise<void> {
-        const { updateId, updateType, run, onExhausted } = params;
-
-        for (let attempt = 1; attempt <= this.updateRetryMaxAttempts; attempt += 1) {
-            if (this.activeSignal?.aborted) {
-                this.logger.info(
-                    { updateId, updateType, attempt },
-                    'Update processing cancelled during shutdown',
-                );
-                return;
-            }
-
-            try {
-                await run();
-                if (attempt > 1) {
-                    this.logger.info(
-                        { updateId, updateType, attempt, maxAttempts: this.updateRetryMaxAttempts },
-                        'Telegram update succeeded after retry',
-                    );
-                }
-                return;
-            } catch (error: unknown) {
-                if (this.isCancelledError(error)) {
-                    this.logger.info(
-                        { updateId, updateType, attempt },
-                        'Update processing cancelled during shutdown',
-                    );
-                    return;
-                }
-
-                const transient = this.classifyTransientUpdateError(error);
-                if (transient === null) {
-                    this.logger.error(
-                        { err: error, updateId, updateType, attempt },
-                        'Skipping Telegram update after non-retryable error',
-                    );
-                    return;
-                }
-
-                if (attempt >= this.updateRetryMaxAttempts) {
-                    this.logger.error(
-                        {
-                            err: error,
-                            updateId,
-                            updateType,
-                            attempts: attempt,
-                            maxAttempts: this.updateRetryMaxAttempts,
-                            reason: transient.reason,
-                            ...(transient.statusCode !== undefined
-                                ? { statusCode: transient.statusCode }
-                                : {}),
-                            ...(transient.retryAfterMs !== undefined
-                                ? { retryAfterMs: transient.retryAfterMs }
-                                : {}),
-                        },
-                        'Exhausted retries for transient Telegram update error',
-                    );
-
-                    if (onExhausted !== undefined && !this.activeSignal?.aborted) {
-                        await onExhausted();
-                    }
-                    return;
-                }
-
-                const delayMs = this.computeUpdateRetryDelayMs(attempt, transient.retryAfterMs);
-                this.logger.warn(
-                    {
-                        err: error,
-                        updateId,
-                        updateType,
-                        attempt,
-                        nextAttempt: attempt + 1,
-                        maxAttempts: this.updateRetryMaxAttempts,
-                        delayMs,
-                        reason: transient.reason,
-                        ...(transient.statusCode !== undefined
-                            ? { statusCode: transient.statusCode }
-                            : {}),
-                        ...(transient.retryAfterMs !== undefined
-                            ? { retryAfterMs: transient.retryAfterMs }
-                            : {}),
-                    },
-                    'Retrying Telegram update after transient error',
-                );
-
-                try {
-                    await this.clock.sleep(delayMs, this.activeSignal);
-                } catch (sleepError: unknown) {
-                    if (this.isCancelledError(sleepError)) {
-                        this.logger.info(
-                            {
-                                updateId,
-                                updateType,
-                                attempt,
-                                maxAttempts: this.updateRetryMaxAttempts,
-                            },
-                            'Update retry backoff cancelled during shutdown',
-                        );
-                        return;
-                    }
-                    throw sleepError;
-                }
-            }
-        }
-    }
-
-    private async sendBestEffortMessageError(
-        api: Context['api'],
-        state: UpdateExecutionState,
-    ): Promise<void> {
-        const target = state.userCommandTarget;
-        if (target === undefined || this.activeSignal?.aborted) {
-            return;
-        }
-
-        try {
-            await this.sendHtmlMessage(
-                api,
-                target.chatId,
-                TEMPORARY_UPDATE_ERROR_TEXT,
-                target.messageThreadId,
-            );
-        } catch (error: unknown) {
-            if (this.isCancelledError(error)) {
-                return;
-            }
-            this.logger.warn(
-                {
-                    err: error,
-                    chatId: target.chatId,
-                    messageThreadId: target.messageThreadId,
-                },
-                'Failed to send best-effort temporary error message after update retry exhaustion',
-            );
-        }
-    }
-
-    private async sendBestEffortCallbackError(
-        api: Context['api'],
-        state: UpdateExecutionState,
-    ): Promise<void> {
-        const context = state.callbackContext;
-        if (context === undefined || this.activeSignal?.aborted) {
-            return;
-        }
-
-        await this.safeAnswerCallbackQuery(
-            api,
-            context.queryId,
-            {
-                text: TEMPORARY_CALLBACK_ERROR_TEXT,
-                show_alert: true,
-            },
-            state,
-        );
-    }
-
-    private async sendHtmlMessage(
-        api: Context['api'],
-        chatId: number,
-        text: string,
-        messageThreadId: number = GENERAL_CHAT_THREAD_ID,
-        replyMarkup?: InlineKeyboardMarkup,
-    ): Promise<void> {
-        const other: Parameters<Context['api']['sendMessage']>[2] = {
-            parse_mode: 'HTML',
-            ...(messageThreadId !== GENERAL_CHAT_THREAD_ID
-                ? { message_thread_id: messageThreadId }
-                : {}),
-            ...(replyMarkup !== undefined
-                ? { reply_markup: toGrammyReplyMarkup(replyMarkup) }
-                : {}),
-        };
-
-        await api.sendMessage(chatId, text, other, toGrammyAbortSignal(this.activeSignal));
-    }
-
-    private async editHtmlMessage(
-        api: Context['api'],
-        chatId: number,
-        messageId: number,
-        text: string,
-        replyMarkup?: InlineKeyboardMarkup,
-    ): Promise<void> {
-        const other: Parameters<Context['api']['editMessageText']>[3] = {
-            parse_mode: 'HTML',
-            ...(replyMarkup !== undefined
-                ? { reply_markup: toGrammyReplyMarkup(replyMarkup) }
-                : {}),
-        };
-
-        try {
-            await api.editMessageText(
-                chatId,
-                messageId,
-                text,
-                other,
-                toGrammyAbortSignal(this.activeSignal),
-            );
-        } catch (error: unknown) {
-            if (isMessageNotModifiedError(error)) {
-                return;
-            }
-            throw error;
-        }
-    }
-
-    private async safeAnswerCallbackQuery(
-        api: Context['api'],
-        queryId: string,
-        other?: Parameters<Context['api']['answerCallbackQuery']>[1],
-        state?: UpdateExecutionState,
-    ): Promise<void> {
-        if (other === undefined && state?.callbackAnswered === true) {
-            return;
-        }
-
-        try {
-            await api.answerCallbackQuery(queryId, other, toGrammyAbortSignal(this.activeSignal));
-            if (state !== undefined) {
-                state.callbackAnswered = true;
-            }
-        } catch (error: unknown) {
-            if (this.isCancelledError(error)) {
-                return;
-            }
-            this.logger.error({ err: error, queryId }, 'Failed to answer callback query');
-        }
     }
 
     private async handleMessage(
@@ -1182,9 +673,13 @@ export class TelegramBotService {
         }
         const message = rawMessage;
 
-        const migration = this.extractChatMigration(message);
+        const migration = this.chatLifecycleHandler.extractChatMigration(message);
         if (migration !== null) {
-            this.handleChatMigration(migration.oldChatId, migration.newChatId, migration.newTitle);
+            this.chatLifecycleHandler.handleChatMigration(
+                migration.oldChatId,
+                migration.newChatId,
+                migration.newTitle,
+            );
             return;
         }
 
@@ -1223,7 +718,12 @@ export class TelegramBotService {
         if (command.kind === 'unknown') {
             if (message.chat.type === 'private') {
                 state.userCommandTarget = { chatId, messageThreadId };
-                await this.sendHtmlMessage(api, chatId, UNKNOWN_COMMAND_TEXT, messageThreadId);
+                await this.apiAdapter.sendHtmlMessage(
+                    api,
+                    chatId,
+                    UNKNOWN_COMMAND_TEXT,
+                    messageThreadId,
+                );
             }
             return;
         }
@@ -1252,7 +752,7 @@ export class TelegramBotService {
                     },
                     'Rejected Telegram command due to per-user rate limit',
                 );
-                await this.sendHtmlMessage(
+                await this.apiAdapter.sendHtmlMessage(
                     api,
                     chatId,
                     COMMAND_RATE_LIMIT_EXCEEDED_TEXT,
@@ -1292,264 +792,6 @@ export class TelegramBotService {
         );
     }
 
-    private extractChatMigration(message: Message): {
-        readonly oldChatId: number;
-        readonly newChatId: number;
-        readonly newTitle?: string;
-    } | null {
-        const chatTitle =
-            'title' in message.chat &&
-            typeof message.chat.title === 'string' &&
-            message.chat.title.length > 0
-                ? message.chat.title
-                : undefined;
-
-        if (
-            'migrate_to_chat_id' in message &&
-            typeof message.migrate_to_chat_id === 'number' &&
-            Number.isSafeInteger(message.migrate_to_chat_id) &&
-            message.migrate_to_chat_id !== 0 &&
-            message.migrate_to_chat_id !== message.chat.id
-        ) {
-            return {
-                oldChatId: message.chat.id,
-                newChatId: message.migrate_to_chat_id,
-                ...(chatTitle !== undefined ? { newTitle: chatTitle } : {}),
-            };
-        }
-
-        if (
-            'migrate_from_chat_id' in message &&
-            typeof message.migrate_from_chat_id === 'number' &&
-            Number.isSafeInteger(message.migrate_from_chat_id) &&
-            message.migrate_from_chat_id !== 0 &&
-            message.migrate_from_chat_id !== message.chat.id
-        ) {
-            return {
-                oldChatId: message.migrate_from_chat_id,
-                newChatId: message.chat.id,
-                ...(chatTitle !== undefined ? { newTitle: chatTitle } : {}),
-            };
-        }
-
-        return null;
-    }
-
-    private handleChatMigration(oldChatId: number, newChatId: number, newTitle?: string): void {
-        try {
-            if (this.destinationLifecycle !== undefined) {
-                const result = this.destinationLifecycle.migrateChat(
-                    oldChatId,
-                    newChatId,
-                    newTitle,
-                );
-                if (
-                    result.migratedChats > 0 ||
-                    result.migratedSubscriptions > 0 ||
-                    result.deduplicatedSubscriptions > 0 ||
-                    result.migratedDestinations > 0 ||
-                    result.migratedNotifications > 0
-                ) {
-                    this.logger.info(
-                        {
-                            oldChatId,
-                            newChatId,
-                            migratedChats: result.migratedChats,
-                            migratedSubscriptions: result.migratedSubscriptions,
-                            deduplicatedSubscriptions: result.deduplicatedSubscriptions,
-                            migratedDestinations: result.migratedDestinations,
-                            migratedNotifications: result.migratedNotifications,
-                        },
-                        'Migrated Telegram chat subscriptions and queues after group upgrade',
-                    );
-                }
-                return;
-            }
-
-            const result = this.transactionManager.retryInTransaction(() => {
-                const subResult = this.subscriptionRepo.migrateChat(oldChatId, newChatId, newTitle);
-                for (const dupSubId of subResult.duplicateSubscriptionIds) {
-                    this.domainEventsRepo.cancelForSubscription(dupSubId);
-                }
-                const migratedDestinations = this.domainEventsRepo.migratePendingChatId(
-                    oldChatId,
-                    newChatId,
-                );
-                return { subResult, migratedDestinations };
-            });
-
-            if (
-                result.subResult.migratedChats > 0 ||
-                result.subResult.migratedSubscriptions > 0 ||
-                result.subResult.duplicateSubscriptionIds.length > 0 ||
-                result.migratedDestinations > 0
-            ) {
-                this.logger.warn(
-                    {
-                        oldChatId,
-                        newChatId,
-                        migratedChats: result.subResult.migratedChats,
-                        migratedSubscriptions: result.subResult.migratedSubscriptions,
-                        deduplicatedSubscriptions: result.subResult.duplicateSubscriptionIds.length,
-                        migratedDestinations: result.migratedDestinations,
-                    },
-                    'Migrated Telegram chat without notificationRepo; pending notifications were not updated',
-                );
-            }
-        } catch (error: unknown) {
-            if (isTransientSqliteError(error)) {
-                throw error;
-            }
-            if (error instanceof DatabaseError) {
-                this.logger.error(
-                    { err: error, oldChatId, newChatId },
-                    'Failed to migrate Telegram chat after group upgrade',
-                );
-                return;
-            }
-            throw error;
-        }
-    }
-
-    private handleMyChatMember(rawUpdate: unknown): void {
-        if (!hasValidMyChatMemberPayload(rawUpdate)) {
-            this.logger.warn(
-                'Ignoring malformed my_chat_member update without required chat or member metadata',
-            );
-            return;
-        }
-        const update = rawUpdate;
-        const newMember = update.new_chat_member;
-        const oldStatus = extractOldChatMemberStatus(update);
-        const isUnavailable =
-            newMember.status === 'kicked' ||
-            newMember.status === 'left' ||
-            (newMember.status === 'restricted' && !newMember.can_send_messages);
-
-        if (!isUnavailable) {
-            return;
-        }
-
-        const chatId = update.chat.id;
-        let result: DisableSubscriptionsResult;
-        try {
-            if (this.destinationLifecycle !== undefined) {
-                result = this.destinationLifecycle.disableChat(chatId);
-            } else {
-                result = this.disableChatSubscriptionsFallback(chatId);
-            }
-        } catch (error: unknown) {
-            if (isTransientSqliteError(error)) {
-                throw error;
-            }
-            if (error instanceof DatabaseError) {
-                this.logger.error(
-                    {
-                        err: error,
-                        chatId,
-                        oldStatus,
-                        newStatus: newMember.status,
-                    },
-                    'Failed to disable Telegram subscriptions after my_chat_member update',
-                );
-                return;
-            }
-            throw error;
-        }
-
-        if (result.disabledSubscriptionIds.length > 0) {
-            this.logger.warn(
-                {
-                    chatId,
-                    chatType: update.chat.type,
-                    oldStatus,
-                    newStatus: newMember.status,
-                    disabledSubscriptionIds: result.disabledSubscriptionIds,
-                    disabledClanTags: result.disabledClanTags,
-                    untrackedClanTags: result.untrackedClanTags,
-                },
-                'Automatically disabled Telegram subscriptions after my_chat_member update',
-            );
-        }
-    }
-
-    private disableChatSubscriptionsFallback(chatId: number): DisableSubscriptionsResult {
-        return this.transactionManager.retryInTransaction(() => {
-            const subscriptions = this.subscriptionRepo.getSubscriptionsForChat(chatId);
-            if (subscriptions.length === 0) {
-                return {
-                    disabledSubscriptionIds: [],
-                    disabledClanTags: [],
-                    untrackedClanTags: [],
-                };
-            }
-
-            const disabledSubscriptionIds: number[] = [];
-            const disabledClanTags = new Set<string>();
-            const untrackedClanTags = new Set<string>();
-
-            for (const subscription of subscriptions) {
-                this.domainEventsRepo.cancelForSubscription(subscription.subscriptionId);
-                const removed = this.subscriptionRepo.unsubscribeFromChat(
-                    subscription.chatId,
-                    subscription.messageThreadId,
-                    subscription.clanTag,
-                );
-                if (!removed) {
-                    continue;
-                }
-
-                disabledSubscriptionIds.push(subscription.subscriptionId);
-                disabledClanTags.add(subscription.clanTag);
-
-                if (
-                    !this.subscriptionRepo.hasSubscriptionsForChat(
-                        subscription.chatId,
-                        subscription.messageThreadId,
-                    )
-                ) {
-                    this.subscriptionRepo.deleteTelegramChat(
-                        subscription.chatId,
-                        subscription.messageThreadId,
-                    );
-                }
-
-                if (!this.subscriptionRepo.hasSubscriptionsForClan(subscription.clanTag)) {
-                    this.clansRepo.disableTracking(subscription.clanTag);
-                    untrackedClanTags.add(subscription.clanTag);
-                }
-            }
-
-            return {
-                disabledSubscriptionIds,
-                disabledClanTags: [...disabledClanTags],
-                untrackedClanTags: [...untrackedClanTags],
-            };
-        });
-    }
-
-    private async canManageCurrentChat(
-        api: Context['api'],
-        chatId: number,
-        userId: number,
-        chatType: string,
-    ): Promise<boolean> {
-        if (chatType === 'private') {
-            return chatId === userId;
-        }
-
-        if (chatType !== 'group' && chatType !== 'supergroup') {
-            return false;
-        }
-
-        const member = await api.getChatMember(
-            chatId,
-            userId,
-            toGrammyAbortSignal(this.activeSignal),
-        );
-        return member.status === 'administrator' || member.status === 'creator';
-    }
-
     private async lookupClanForLink(clanTag: string): Promise<ClanLookupOutcome> {
         if (this.cocApiClient === undefined) {
             return { status: 'unavailable' };
@@ -1565,7 +807,7 @@ export class TelegramBotService {
             }
             return { status: 'found', data };
         } catch (error: unknown) {
-            if (this.isCancelledError(error)) {
+            if (this.apiAdapter.isCancelledError(error)) {
                 return { status: 'aborted' };
             }
             if (isCocApiError(error) && (error.kind === 'not_found' || error.statusCode === 404)) {
@@ -1691,7 +933,7 @@ export class TelegramBotService {
         state: UpdateExecutionState,
     ): Promise<void> {
         if (state.linkCommittedReply !== undefined) {
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 state.linkCommittedReply.text,
@@ -1703,7 +945,7 @@ export class TelegramBotService {
 
         const defaultPreset = resolveDefaultPreset(chat.type);
         if (defaultPreset === null) {
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 'Этот тип Telegram-чата пока не поддерживается для привязки.',
@@ -1713,36 +955,38 @@ export class TelegramBotService {
         }
 
         if (command.status === 'invalid_arguments') {
-            await this.sendHtmlMessage(api, chatId, LINK_INVALID_ARGUMENTS_TEXT, messageThreadId);
+            await this.apiAdapter.sendHtmlMessage(
+                api,
+                chatId,
+                LINK_INVALID_ARGUMENTS_TEXT,
+                messageThreadId,
+            );
             return;
         }
 
         if (command.status === 'invalid_clan_tag') {
-            await this.sendHtmlMessage(api, chatId, LINK_INVALID_TAG_TEXT, messageThreadId);
+            await this.apiAdapter.sendHtmlMessage(
+                api,
+                chatId,
+                LINK_INVALID_TAG_TEXT,
+                messageThreadId,
+            );
             return;
         }
 
-        let canManage: boolean;
-        try {
-            canManage = await this.canManageCurrentChat(api, chatId, userId, chat.type);
-        } catch (error: unknown) {
-            if (this.isCancelledError(error)) {
-                return;
-            }
-            if (this.classifyTransientUpdateError(error) !== null) {
-                throw error;
-            }
-            this.logger.error({ err: error, chatId }, 'Failed to check permissions for /link');
-            await this.sendHtmlMessage(api, chatId, PERMISSION_CHECK_ERROR_TEXT, messageThreadId);
-            return;
-        }
-
-        if (this.activeSignal?.aborted) {
-            return;
-        }
-
+        const canManage = await this.chatAccessGuard.ensureCanManageChat({
+            api,
+            chatId,
+            userId,
+            chatType: chat.type,
+            errorLogMessage: 'Failed to check permissions for /link',
+            response: {
+                kind: 'message',
+                messageThreadId,
+                deniedText: ONLY_ADMIN_TEXT,
+            },
+        });
         if (!canManage) {
-            await this.sendHtmlMessage(api, chatId, ONLY_ADMIN_TEXT, messageThreadId);
             return;
         }
 
@@ -1761,7 +1005,7 @@ export class TelegramBotService {
                     { err: error, chatId, clanTag },
                     'Failed to check existing subscription or limits for /link',
                 );
-                await this.sendHtmlMessage(
+                await this.apiAdapter.sendHtmlMessage(
                     api,
                     chatId,
                     'Не удалось сохранить привязку. Попробуйте ещё раз позже.',
@@ -1773,7 +1017,7 @@ export class TelegramBotService {
         }
 
         if (precheck.status === 'already_linked') {
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 formatAlreadyLinkedText({
@@ -1800,7 +1044,7 @@ export class TelegramBotService {
                 },
                 'Rejected /link because Telegram destination reached clan limit',
             );
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 formatDestinationClanLimitText(this.maxClansPerDestination, messageThreadId),
@@ -1820,7 +1064,7 @@ export class TelegramBotService {
                 },
                 'Rejected /link because instance reached tracked clans limit',
             );
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 formatInstanceClanLimitText(this.maxTrackedClans),
@@ -1836,7 +1080,7 @@ export class TelegramBotService {
         state.linkLookup = lookup;
 
         if (lookup.status === 'not_found') {
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 formatClanNotFoundText(clanTag),
@@ -1863,7 +1107,7 @@ export class TelegramBotService {
             }
             if (error instanceof DatabaseError) {
                 this.logger.error({ err: error, chatId, clanTag }, 'Failed to link clan to chat');
-                await this.sendHtmlMessage(
+                await this.apiAdapter.sendHtmlMessage(
                     api,
                     chatId,
                     'Не удалось сохранить привязку. Попробуйте ещё раз позже.',
@@ -1875,7 +1119,7 @@ export class TelegramBotService {
         }
 
         if (linkOutcome.status === 'already_linked') {
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 formatAlreadyLinkedText({
@@ -1902,7 +1146,7 @@ export class TelegramBotService {
                 },
                 'Rejected /link in transaction because Telegram destination reached clan limit',
             );
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 formatDestinationClanLimitText(this.maxClansPerDestination, messageThreadId),
@@ -1922,7 +1166,7 @@ export class TelegramBotService {
                 },
                 'Rejected /link in transaction because instance reached tracked clans limit',
             );
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 formatInstanceClanLimitText(this.maxTrackedClans),
@@ -1955,7 +1199,13 @@ export class TelegramBotService {
             replyMarkup,
         };
 
-        await this.sendHtmlMessage(api, chatId, responseText, messageThreadId, replyMarkup);
+        await this.apiAdapter.sendHtmlMessage(
+            api,
+            chatId,
+            responseText,
+            messageThreadId,
+            replyMarkup,
+        );
     }
 
     private async handleUnlinkCommand(
@@ -1968,7 +1218,7 @@ export class TelegramBotService {
         state: UpdateExecutionState,
     ): Promise<void> {
         if (state.unlinkCommittedReply !== undefined) {
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 state.unlinkCommittedReply.text,
@@ -1978,7 +1228,7 @@ export class TelegramBotService {
         }
 
         if (!isSupportedTelegramChatType(chat.type)) {
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 'Этот тип Telegram-чата пока не поддерживается для отвязки.',
@@ -1988,7 +1238,7 @@ export class TelegramBotService {
         }
 
         if (command.status === 'invalid_arguments') {
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 'Использование: /unlink #ТЕГ_КЛАНА\nНапример: /unlink #2PPLQ',
@@ -1998,7 +1248,7 @@ export class TelegramBotService {
         }
 
         if (command.status === 'invalid_clan_tag') {
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 'Некорректный тег клана. Используйте формат #TAG или TAG.',
@@ -2007,27 +1257,19 @@ export class TelegramBotService {
             return;
         }
 
-        let canManage: boolean;
-        try {
-            canManage = await this.canManageCurrentChat(api, chatId, userId, chat.type);
-        } catch (error: unknown) {
-            if (this.isCancelledError(error)) {
-                return;
-            }
-            if (this.classifyTransientUpdateError(error) !== null) {
-                throw error;
-            }
-            this.logger.error({ err: error, chatId }, 'Failed to check permissions for /unlink');
-            await this.sendHtmlMessage(api, chatId, PERMISSION_CHECK_ERROR_TEXT, messageThreadId);
-            return;
-        }
-
-        if (this.activeSignal?.aborted) {
-            return;
-        }
-
+        const canManage = await this.chatAccessGuard.ensureCanManageChat({
+            api,
+            chatId,
+            userId,
+            chatType: chat.type,
+            errorLogMessage: 'Failed to check permissions for /unlink',
+            response: {
+                kind: 'message',
+                messageThreadId,
+                deniedText: ONLY_ADMIN_TEXT,
+            },
+        });
         if (!canManage) {
-            await this.sendHtmlMessage(api, chatId, ONLY_ADMIN_TEXT, messageThreadId);
             return;
         }
 
@@ -2044,7 +1286,7 @@ export class TelegramBotService {
                     { err: error, chatId, clanTag },
                     'Failed to unlink clan from chat',
                 );
-                await this.sendHtmlMessage(
+                await this.apiAdapter.sendHtmlMessage(
                     api,
                     chatId,
                     'Не удалось отвязать чат. Попробуйте ещё раз позже.',
@@ -2059,7 +1301,7 @@ export class TelegramBotService {
             ? `Готово! ${chat.type === 'private' ? 'Личный чат' : 'Общий чат'} отвязан от клана ${clanTag}.`
             : `Этот чат не привязан к клану ${clanTag}.`;
         state.unlinkCommittedReply = { text: replyText };
-        await this.sendHtmlMessage(api, chatId, replyText, messageThreadId);
+        await this.apiAdapter.sendHtmlMessage(api, chatId, replyText, messageThreadId);
     }
 
     private renderViewScreen(
@@ -2204,7 +1446,7 @@ export class TelegramBotService {
         command: ViewBotCommand,
     ): Promise<void> {
         if (!isSupportedTelegramChatType(chatType)) {
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 'Этот тип Telegram-чата пока не поддерживается.',
@@ -2214,7 +1456,7 @@ export class TelegramBotService {
         }
 
         if (command.status === 'invalid_arguments') {
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 formatViewInvalidArgumentsText(command.view),
@@ -2224,7 +1466,7 @@ export class TelegramBotService {
         }
 
         if (command.status === 'invalid_clan_tag') {
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 formatViewInvalidTagText(command.view),
@@ -2248,7 +1490,12 @@ export class TelegramBotService {
                     { err: error, chatId, messageThreadId, view: command.view },
                     'Failed to load subscriptions for view command',
                 );
-                await this.sendHtmlMessage(api, chatId, VIEW_LOAD_ERROR_TEXT, messageThreadId);
+                await this.apiAdapter.sendHtmlMessage(
+                    api,
+                    chatId,
+                    VIEW_LOAD_ERROR_TEXT,
+                    messageThreadId,
+                );
                 return;
             }
             throw error;
@@ -2257,12 +1504,17 @@ export class TelegramBotService {
         const resolution = resolveViewClanSubscription(subscriptions, command.clanTag);
 
         if (resolution.status === 'no_clans') {
-            await this.sendHtmlMessage(api, chatId, formatViewNoClansText(), messageThreadId);
+            await this.apiAdapter.sendHtmlMessage(
+                api,
+                chatId,
+                formatViewNoClansText(),
+                messageThreadId,
+            );
             return;
         }
 
         if (resolution.status === 'not_subscribed') {
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 formatViewClanNotSubscribedText(resolution.clanTag),
@@ -2272,7 +1524,7 @@ export class TelegramBotService {
         }
 
         if (resolution.status === 'select_clan') {
-            await this.sendHtmlMessage(
+            await this.apiAdapter.sendHtmlMessage(
                 api,
                 chatId,
                 formatViewClanSelectText(command.view),
@@ -2300,13 +1552,24 @@ export class TelegramBotService {
                     },
                     'Failed to render SQLite view for command',
                 );
-                await this.sendHtmlMessage(api, chatId, VIEW_LOAD_ERROR_TEXT, messageThreadId);
+                await this.apiAdapter.sendHtmlMessage(
+                    api,
+                    chatId,
+                    VIEW_LOAD_ERROR_TEXT,
+                    messageThreadId,
+                );
                 return;
             }
             throw error;
         }
 
-        await this.sendHtmlMessage(api, chatId, screen.text, messageThreadId, screen.keyboard);
+        await this.apiAdapter.sendHtmlMessage(
+            api,
+            chatId,
+            screen.text,
+            messageThreadId,
+            screen.keyboard,
+        );
     }
 
     private async handleViewCallback(
@@ -2316,7 +1579,7 @@ export class TelegramBotService {
         state: UpdateExecutionState,
     ): Promise<void> {
         if (!isSupportedTelegramChatType(context.chatType)) {
-            await this.safeAnswerCallbackQuery(
+            await this.apiAdapter.safeAnswerCallbackQuery(
                 api,
                 context.queryId,
                 {
@@ -2347,7 +1610,7 @@ export class TelegramBotService {
                     },
                     'Rejected Telegram view callback due to per-user rate limit',
                 );
-                await this.safeAnswerCallbackQuery(
+                await this.apiAdapter.safeAnswerCallbackQuery(
                     api,
                     context.queryId,
                     {
@@ -2382,7 +1645,7 @@ export class TelegramBotService {
                         },
                         'Failed to load subscriptions for view callback',
                     );
-                    await this.safeAnswerCallbackQuery(
+                    await this.apiAdapter.safeAnswerCallbackQuery(
                         api,
                         context.queryId,
                         {
@@ -2399,11 +1662,16 @@ export class TelegramBotService {
             const resolution = resolveViewClanSubscription(subscriptions, null);
 
             if (resolution.status === 'no_clans') {
-                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                await this.apiAdapter.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    undefined,
+                    state,
+                );
                 if (this.activeSignal?.aborted) {
                     return;
                 }
-                await this.editHtmlMessage(
+                await this.apiAdapter.editHtmlMessage(
                     api,
                     context.chatId,
                     context.messageId,
@@ -2414,11 +1682,16 @@ export class TelegramBotService {
             }
 
             if (resolution.status === 'select_clan') {
-                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                await this.apiAdapter.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    undefined,
+                    state,
+                );
                 if (this.activeSignal?.aborted) {
                     return;
                 }
-                await this.editHtmlMessage(
+                await this.apiAdapter.editHtmlMessage(
                     api,
                     context.chatId,
                     context.messageId,
@@ -2450,7 +1723,7 @@ export class TelegramBotService {
                         },
                         'Failed to render SQLite view for menu callback',
                     );
-                    await this.safeAnswerCallbackQuery(
+                    await this.apiAdapter.safeAnswerCallbackQuery(
                         api,
                         context.queryId,
                         {
@@ -2464,11 +1737,11 @@ export class TelegramBotService {
                 throw error;
             }
 
-            await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+            await this.apiAdapter.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
             if (this.activeSignal?.aborted) {
                 return;
             }
-            await this.editHtmlMessage(
+            await this.apiAdapter.editHtmlMessage(
                 api,
                 context.chatId,
                 context.messageId,
@@ -2500,7 +1773,7 @@ export class TelegramBotService {
                     },
                     'Failed to load subscription for view clan callback',
                 );
-                await this.safeAnswerCallbackQuery(
+                await this.apiAdapter.safeAnswerCallbackQuery(
                     api,
                     context.queryId,
                     {
@@ -2515,7 +1788,7 @@ export class TelegramBotService {
         }
 
         if (subscription === null) {
-            await this.safeAnswerCallbackQuery(
+            await this.apiAdapter.safeAnswerCallbackQuery(
                 api,
                 context.queryId,
                 {
@@ -2528,7 +1801,7 @@ export class TelegramBotService {
         }
 
         if (callbackData.kind === 'view:clan_reliability' && !subscription.categories.discipline) {
-            await this.safeAnswerCallbackQuery(
+            await this.apiAdapter.safeAnswerCallbackQuery(
                 api,
                 context.queryId,
                 {
@@ -2568,7 +1841,7 @@ export class TelegramBotService {
                     },
                     'Failed to render SQLite view for clan callback',
                 );
-                await this.safeAnswerCallbackQuery(
+                await this.apiAdapter.safeAnswerCallbackQuery(
                     api,
                     context.queryId,
                     {
@@ -2582,11 +1855,11 @@ export class TelegramBotService {
             throw error;
         }
 
-        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+        await this.apiAdapter.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
         if (this.activeSignal?.aborted) {
             return;
         }
-        await this.editHtmlMessage(
+        await this.apiAdapter.editHtmlMessage(
             api,
             context.chatId,
             context.messageId,
@@ -2609,7 +1882,7 @@ export class TelegramBotService {
 
         const callbackData = parseKnownCallbackData(context.data);
         if (callbackData === null) {
-            await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+            await this.apiAdapter.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
             this.logger.warn({ callbackData: context.data }, 'Ignoring invalid callback data');
             return;
         }
@@ -2666,7 +1939,12 @@ export class TelegramBotService {
 
         if (callbackData.kind === 'guides:guide') {
             if (!this.attackGuideCatalog.isAvailable) {
-                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                await this.apiAdapter.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    undefined,
+                    state,
+                );
                 if (this.activeSignal?.aborted) {
                     return;
                 }
@@ -2683,7 +1961,7 @@ export class TelegramBotService {
             return;
         }
 
-        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+        await this.apiAdapter.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
 
         if (this.activeSignal?.aborted) {
             return;
@@ -2733,7 +2011,7 @@ export class TelegramBotService {
         chatId: number,
         messageThreadId: number,
     ): Promise<void> {
-        await this.sendHtmlMessage(
+        await this.apiAdapter.sendHtmlMessage(
             api,
             chatId,
             START_MENU_TEXT,
@@ -2747,7 +2025,7 @@ export class TelegramBotService {
         chatId: number,
         messageThreadId: number,
     ): Promise<void> {
-        await this.sendHtmlMessage(
+        await this.apiAdapter.sendHtmlMessage(
             api,
             chatId,
             HELP_TEXT,
@@ -2760,7 +2038,7 @@ export class TelegramBotService {
         api: Context['api'],
         context: CallbackContext,
     ): Promise<void> {
-        await this.editHtmlMessage(
+        await this.apiAdapter.editHtmlMessage(
             api,
             context.chatId,
             context.messageId,
@@ -2770,7 +2048,7 @@ export class TelegramBotService {
     }
 
     private async handleHelpCallback(api: Context['api'], context: CallbackContext): Promise<void> {
-        await this.editHtmlMessage(
+        await this.apiAdapter.editHtmlMessage(
             api,
             context.chatId,
             context.messageId,
@@ -2783,7 +2061,7 @@ export class TelegramBotService {
         api: Context['api'],
         context: CallbackContext,
     ): Promise<void> {
-        await this.editHtmlMessage(
+        await this.apiAdapter.editHtmlMessage(
             api,
             context.chatId,
             context.messageId,
@@ -2799,11 +2077,11 @@ export class TelegramBotService {
         state?: UpdateExecutionState,
     ): Promise<void> {
         if (!isSupportedTelegramChatType(context.chatType)) {
-            await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+            await this.apiAdapter.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
             if (this.activeSignal?.aborted) {
                 return;
             }
-            await this.editHtmlMessage(
+            await this.apiAdapter.editHtmlMessage(
                 api,
                 context.chatId,
                 context.messageId,
@@ -2828,11 +2106,16 @@ export class TelegramBotService {
                     { err: error, chatId: context.chatId },
                     'Failed to load linked clans for chat',
                 );
-                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                await this.apiAdapter.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    undefined,
+                    state,
+                );
                 if (this.activeSignal?.aborted) {
                     return;
                 }
-                await this.editHtmlMessage(
+                await this.apiAdapter.editHtmlMessage(
                     api,
                     context.chatId,
                     context.messageId,
@@ -2844,7 +2127,7 @@ export class TelegramBotService {
             throw error;
         }
 
-        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+        await this.apiAdapter.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
         if (this.activeSignal?.aborted) {
             return;
         }
@@ -2859,7 +2142,7 @@ export class TelegramBotService {
             })),
         };
 
-        await this.editHtmlMessage(
+        await this.apiAdapter.editHtmlMessage(
             api,
             context.chatId,
             context.messageId,
@@ -2899,7 +2182,7 @@ export class TelegramBotService {
         state: UpdateExecutionState,
     ): Promise<void> {
         if (!isSupportedTelegramChatType(context.chatType)) {
-            await this.safeAnswerCallbackQuery(
+            await this.apiAdapter.safeAnswerCallbackQuery(
                 api,
                 context.queryId,
                 {
@@ -2931,7 +2214,7 @@ export class TelegramBotService {
                     { err: error, chatId: context.chatId, clanTag },
                     'Failed to load clan card',
                 );
-                await this.safeAnswerCallbackQuery(
+                await this.apiAdapter.safeAnswerCallbackQuery(
                     api,
                     context.queryId,
                     {
@@ -2946,7 +2229,7 @@ export class TelegramBotService {
         }
 
         if (summary === null || cardText === null) {
-            await this.safeAnswerCallbackQuery(
+            await this.apiAdapter.safeAnswerCallbackQuery(
                 api,
                 context.queryId,
                 {
@@ -2958,13 +2241,13 @@ export class TelegramBotService {
             return;
         }
 
-        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+        await this.apiAdapter.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
 
         if (this.activeSignal?.aborted) {
             return;
         }
 
-        await this.editHtmlMessage(
+        await this.apiAdapter.editHtmlMessage(
             api,
             context.chatId,
             context.messageId,
@@ -2994,11 +2277,16 @@ export class TelegramBotService {
                     { err: error, chatId: context.chatId },
                     'Failed to load clans for unlink menu',
                 );
-                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                await this.apiAdapter.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    undefined,
+                    state,
+                );
                 if (this.activeSignal?.aborted) {
                     return;
                 }
-                await this.editHtmlMessage(
+                await this.apiAdapter.editHtmlMessage(
                     api,
                     context.chatId,
                     context.messageId,
@@ -3010,7 +2298,7 @@ export class TelegramBotService {
             throw error;
         }
 
-        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+        await this.apiAdapter.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
         if (this.activeSignal?.aborted) {
             return;
         }
@@ -3024,7 +2312,7 @@ export class TelegramBotService {
             })),
         };
 
-        await this.editHtmlMessage(
+        await this.apiAdapter.editHtmlMessage(
             api,
             context.chatId,
             context.messageId,
@@ -3043,11 +2331,11 @@ export class TelegramBotService {
             callbackData.kind === 'clans:unlink_confirm' &&
             state.unlinkCallbackCommitted !== undefined
         ) {
-            await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+            await this.apiAdapter.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
             if (this.activeSignal?.aborted) {
                 return;
             }
-            await this.editHtmlMessage(
+            await this.apiAdapter.editHtmlMessage(
                 api,
                 context.chatId,
                 context.messageId,
@@ -3063,11 +2351,16 @@ export class TelegramBotService {
 
         if (!isSupportedTelegramChatType(context.chatType)) {
             if (callbackData.kind === 'clans:unlink' && callbackData.clanTag === null) {
-                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                await this.apiAdapter.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    undefined,
+                    state,
+                );
                 if (this.activeSignal?.aborted) {
                     return;
                 }
-                await this.editHtmlMessage(
+                await this.apiAdapter.editHtmlMessage(
                     api,
                     context.chatId,
                     context.messageId,
@@ -3076,7 +2369,7 @@ export class TelegramBotService {
                 );
                 return;
             }
-            await this.safeAnswerCallbackQuery(
+            await this.apiAdapter.safeAnswerCallbackQuery(
                 api,
                 context.queryId,
                 {
@@ -3088,51 +2381,21 @@ export class TelegramBotService {
             return;
         }
 
-        let canManage: boolean;
-        try {
-            canManage = await this.canManageCurrentChat(
-                api,
-                context.chatId,
-                context.userId,
-                context.chatType,
-            );
-        } catch (error: unknown) {
-            if (this.isCancelledError(error)) {
-                return;
-            }
-            if (this.classifyTransientUpdateError(error) !== null) {
-                throw error;
-            }
-            this.logger.error(
-                { err: error, chatId: context.chatId, kind: callbackData.kind },
-                'Failed to check permissions for unlink callback',
-            );
-            await this.safeAnswerCallbackQuery(
-                api,
-                context.queryId,
-                {
-                    text: PERMISSION_CHECK_ERROR_TEXT,
-                    show_alert: true,
-                },
+        const canManage = await this.chatAccessGuard.ensureCanManageChat({
+            api,
+            chatId: context.chatId,
+            userId: context.userId,
+            chatType: context.chatType,
+            errorLogMessage: 'Failed to check permissions for unlink callback',
+            errorLogContext: { kind: callbackData.kind },
+            response: {
+                kind: 'callback',
+                queryId: context.queryId,
                 state,
-            );
-            return;
-        }
-
-        if (this.activeSignal?.aborted) {
-            return;
-        }
-
+                deniedText: context.chatType === 'private' ? ONLY_OWNER_TEXT : ONLY_ADMIN_TEXT,
+            },
+        });
         if (!canManage) {
-            await this.safeAnswerCallbackQuery(
-                api,
-                context.queryId,
-                {
-                    text: context.chatType === 'private' ? ONLY_OWNER_TEXT : ONLY_ADMIN_TEXT,
-                    show_alert: true,
-                },
-                state,
-            );
             return;
         }
 
@@ -3170,7 +2433,7 @@ export class TelegramBotService {
                         { err: error, chatId: context.chatId, clanTag },
                         'Failed to load subscription for unlink confirmation',
                     );
-                    await this.safeAnswerCallbackQuery(
+                    await this.apiAdapter.safeAnswerCallbackQuery(
                         api,
                         context.queryId,
                         {
@@ -3185,7 +2448,7 @@ export class TelegramBotService {
             }
 
             if (summary === null) {
-                await this.safeAnswerCallbackQuery(
+                await this.apiAdapter.safeAnswerCallbackQuery(
                     api,
                     context.queryId,
                     {
@@ -3197,12 +2460,12 @@ export class TelegramBotService {
                 return;
             }
 
-            await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+            await this.apiAdapter.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
             if (this.activeSignal?.aborted) {
                 return;
             }
 
-            await this.editHtmlMessage(
+            await this.apiAdapter.editHtmlMessage(
                 api,
                 context.chatId,
                 context.messageId,
@@ -3247,11 +2510,16 @@ export class TelegramBotService {
                         { err: error, chatId: context.chatId, clanTag: callbackData.clanTag },
                         'Failed to reload clan card after unlink cancel',
                     );
-                    await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                    await this.apiAdapter.safeAnswerCallbackQuery(
+                        api,
+                        context.queryId,
+                        undefined,
+                        state,
+                    );
                     if (this.activeSignal?.aborted) {
                         return;
                     }
-                    await this.editHtmlMessage(
+                    await this.apiAdapter.editHtmlMessage(
                         api,
                         context.chatId,
                         context.messageId,
@@ -3264,11 +2532,16 @@ export class TelegramBotService {
             }
 
             if (summary !== null && cardText !== null) {
-                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                await this.apiAdapter.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    undefined,
+                    state,
+                );
                 if (this.activeSignal?.aborted) {
                     return;
                 }
-                await this.editHtmlMessage(
+                await this.apiAdapter.editHtmlMessage(
                     api,
                     context.chatId,
                     context.messageId,
@@ -3299,11 +2572,16 @@ export class TelegramBotService {
                     { err: error, chatId: context.chatId, clanTag },
                     'Failed to unlink clan via callback',
                 );
-                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                await this.apiAdapter.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    undefined,
+                    state,
+                );
                 if (this.activeSignal?.aborted) {
                     return;
                 }
-                await this.editHtmlMessage(
+                await this.apiAdapter.editHtmlMessage(
                     api,
                     context.chatId,
                     context.messageId,
@@ -3316,12 +2594,12 @@ export class TelegramBotService {
         }
 
         state.unlinkCallbackCommitted = result;
-        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+        await this.apiAdapter.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
         if (this.activeSignal?.aborted) {
             return;
         }
 
-        await this.editHtmlMessage(
+        await this.apiAdapter.editHtmlMessage(
             api,
             context.chatId,
             context.messageId,
@@ -3525,7 +2803,7 @@ export class TelegramBotService {
             outcome = state.settingsCallbackCommitted;
         } else {
             if (!isSupportedTelegramChatType(context.chatType)) {
-                await this.safeAnswerCallbackQuery(
+                await this.apiAdapter.safeAnswerCallbackQuery(
                     api,
                     context.queryId,
                     {
@@ -3537,54 +2815,24 @@ export class TelegramBotService {
                 return;
             }
 
-            let canManage: boolean;
-            try {
-                canManage = await this.canManageCurrentChat(
-                    api,
-                    context.chatId,
-                    context.userId,
-                    context.chatType,
-                );
-            } catch (error: unknown) {
-                if (this.isCancelledError(error)) {
-                    return;
-                }
-                if (this.classifyTransientUpdateError(error) !== null) {
-                    throw error;
-                }
-                this.logger.error(
-                    { err: error, chatId: context.chatId, kind: callbackData.kind },
-                    'Failed to check permissions for settings callback',
-                );
-                await this.safeAnswerCallbackQuery(
-                    api,
-                    context.queryId,
-                    {
-                        text: PERMISSION_CHECK_ERROR_TEXT,
-                        show_alert: true,
-                    },
+            const canManage = await this.chatAccessGuard.ensureCanManageChat({
+                api,
+                chatId: context.chatId,
+                userId: context.userId,
+                chatType: context.chatType,
+                errorLogMessage: 'Failed to check permissions for settings callback',
+                errorLogContext: { kind: callbackData.kind },
+                response: {
+                    kind: 'callback',
+                    queryId: context.queryId,
                     state,
-                );
-                return;
-            }
-
-            if (this.activeSignal?.aborted) {
-                return;
-            }
-
+                    deniedText:
+                        context.chatType === 'private'
+                            ? SETTINGS_ONLY_OWNER_TEXT
+                            : SETTINGS_ONLY_ADMIN_TEXT,
+                },
+            });
             if (!canManage) {
-                await this.safeAnswerCallbackQuery(
-                    api,
-                    context.queryId,
-                    {
-                        text:
-                            context.chatType === 'private'
-                                ? SETTINGS_ONLY_OWNER_TEXT
-                                : SETTINGS_ONLY_ADMIN_TEXT,
-                        show_alert: true,
-                    },
-                    state,
-                );
                 return;
             }
 
@@ -3613,7 +2861,7 @@ export class TelegramBotService {
                         callbackData.kind === 'settings:open' ||
                         callbackData.kind === 'settings:tz' ||
                         callbackData.kind === 'settings:tzall';
-                    await this.safeAnswerCallbackQuery(
+                    await this.apiAdapter.safeAnswerCallbackQuery(
                         api,
                         context.queryId,
                         {
@@ -3633,7 +2881,7 @@ export class TelegramBotService {
         }
 
         if (outcome.status === 'not_found') {
-            await this.safeAnswerCallbackQuery(
+            await this.apiAdapter.safeAnswerCallbackQuery(
                 api,
                 context.queryId,
                 {
@@ -3646,7 +2894,7 @@ export class TelegramBotService {
         }
 
         if (outcome.status === 'last_category') {
-            await this.safeAnswerCallbackQuery(
+            await this.apiAdapter.safeAnswerCallbackQuery(
                 api,
                 context.queryId,
                 {
@@ -3658,7 +2906,7 @@ export class TelegramBotService {
             return;
         }
 
-        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+        await this.apiAdapter.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
 
         if (this.activeSignal?.aborted) {
             return;
@@ -3670,7 +2918,7 @@ export class TelegramBotService {
                 : callbackData.kind === 'settings:tzall'
                   ? this.buildTimezoneAllSelectScreen(outcome.subscription, outcome.clanName)
                   : this.buildSubscriptionSettingsScreen(outcome.subscription, outcome.clanName);
-        await this.editHtmlMessage(
+        await this.apiAdapter.editHtmlMessage(
             api,
             context.chatId,
             context.messageId,
@@ -3683,7 +2931,7 @@ export class TelegramBotService {
         api: Context['api'],
         context: CallbackContext,
     ): Promise<void> {
-        await this.editHtmlMessage(
+        await this.apiAdapter.editHtmlMessage(
             api,
             context.chatId,
             context.messageId,
@@ -3696,7 +2944,7 @@ export class TelegramBotService {
         api: Context['api'],
         context: CallbackContext,
     ): Promise<void> {
-        await this.editHtmlMessage(
+        await this.apiAdapter.editHtmlMessage(
             api,
             context.chatId,
             context.messageId,
@@ -3715,7 +2963,7 @@ export class TelegramBotService {
             strategies.length > 0
                 ? 'Выберите стратегию:'
                 : `Для Ратуши ${String(townHall)} пока нет доступных стратегий.`;
-        await this.editHtmlMessage(
+        await this.apiAdapter.editHtmlMessage(
             api,
             context.chatId,
             context.messageId,
@@ -3733,7 +2981,7 @@ export class TelegramBotService {
         const guides = this.attackGuideCatalog.getGuidesForStrategy(townHall, armyId);
         if (guides.length === 0) {
             this.logger.warn({ townHall, armyId }, 'No guides found for strategy callback');
-            await this.editHtmlMessage(
+            await this.apiAdapter.editHtmlMessage(
                 api,
                 context.chatId,
                 context.messageId,
@@ -3743,7 +2991,7 @@ export class TelegramBotService {
             return;
         }
 
-        await this.editHtmlMessage(
+        await this.apiAdapter.editHtmlMessage(
             api,
             context.chatId,
             context.messageId,
@@ -3765,7 +3013,7 @@ export class TelegramBotService {
                 { townHall, guideId },
                 'Guide not found or not available for town hall callback',
             );
-            await this.safeAnswerCallbackQuery(
+            await this.apiAdapter.safeAnswerCallbackQuery(
                 api,
                 context.queryId,
                 {
@@ -3777,13 +3025,13 @@ export class TelegramBotService {
             return;
         }
 
-        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+        await this.apiAdapter.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
 
         if (this.activeSignal?.aborted) {
             return;
         }
 
-        await this.sendHtmlMessage(
+        await this.apiAdapter.sendHtmlMessage(
             api,
             context.chatId,
             `${escapeHtml(guide.title)}\n${escapeHtml(guide.youtubeUrl)}`,
