@@ -50,6 +50,31 @@ function parseWithSchema<TSchema extends z.ZodTypeAny>(
     return result.data as z.output<TSchema>;
 }
 
+const REQUIRED_TAG_ERROR =
+    "Tag must be a non-empty string starting with '#' and without whitespace";
+const REQUIRED_API_TIME_ERROR =
+    'Timestamp must be a valid non-zero CoC API timestamp (YYYYMMDDTHHMMSS[.fff]Z)';
+
+const requiredTagSchema = z
+    .string()
+    .refine((value) => value.length > 1 && value.startsWith('#') && !/\s/.test(value), {
+        message: REQUIRED_TAG_ERROR,
+    });
+
+function normalizeTagForComparison(tag: string): string {
+    const trimmed = tag.trim();
+    const withHash = trimmed.startsWith('#') ? trimmed : `#${trimmed}`;
+    return withHash.toUpperCase();
+}
+
+function tagsMatchIgnoreCase(left: string, right: string): boolean {
+    return normalizeTagForComparison(left) === normalizeTagForComparison(right);
+}
+
+function isValidPositiveApiTime(value: string | undefined): value is string {
+    return value !== undefined && parseApiTimeToUnix(value) > 0;
+}
+
 const optionalIdSchema = z
     .object({
         id: z.number().int().default(0),
@@ -77,7 +102,7 @@ const clanCapitalSchema = z
     .nullish();
 
 export const clanMemberSchema = z.object({
-    tag: z.string().default('unknown'),
+    tag: requiredTagSchema,
     name: z.string().default('Unknown'),
     role: z.string().default('member'),
     townHallLevel: z.number().int().default(1),
@@ -92,7 +117,7 @@ export const clanMemberSchema = z.object({
 });
 
 export const clanResponseSchema = z.object({
-    tag: z.string(),
+    tag: requiredTagSchema,
     name: z.string().default('Unknown'),
     description: z.string().default(''),
     location: clanLocationSchema,
@@ -119,8 +144,22 @@ export const clanResponseSchema = z.object({
     memberList: z.array(clanMemberSchema),
 });
 
-export function parseClanResponse(raw: unknown, endpoint: string): CompleteClanData {
+export function parseClanResponse(
+    raw: unknown,
+    endpoint: string,
+    expectedClanTag?: string,
+): CompleteClanData {
     const parsed = parseWithSchema(clanResponseSchema, raw, endpoint, 'clan response');
+
+    if (expectedClanTag !== undefined && !tagsMatchIgnoreCase(parsed.tag, expectedClanTag)) {
+        throw new CocApiError(
+            `[CocApiClient] Invalid clan response (endpoint = ${endpoint}): response clan tag ${parsed.tag} does not match requested clan tag ${expectedClanTag}`,
+            {
+                kind: 'invalid_schema',
+                endpoint,
+            },
+        );
+    }
 
     const clan: Clan = {
         tag: parsed.tag,
@@ -180,7 +219,7 @@ export function parseClanResponse(raw: unknown, endpoint: string): CompleteClanD
 }
 
 export const warAttackSchema = z.object({
-    defenderTag: z.string().default('unknown'),
+    defenderTag: requiredTagSchema,
     stars: z.number().int().default(0),
     destructionPercentage: z.number().default(0),
     order: z.number().int().default(0),
@@ -188,7 +227,7 @@ export const warAttackSchema = z.object({
 });
 
 export const warMemberSchema = z.object({
-    tag: z.string().default('unknown'),
+    tag: requiredTagSchema,
     name: z.string().default('Unknown'),
     townhallLevel: z.number().int().default(0),
     mapPosition: z.number().int().default(0),
@@ -196,7 +235,7 @@ export const warMemberSchema = z.object({
 });
 
 export const warClanSchema = z.object({
-    tag: z.string().default('unknown'),
+    tag: requiredTagSchema,
     name: z.string().default('Unknown'),
     clanLevel: z.number().int().default(0),
     attacks: z.number().int().default(0),
@@ -209,16 +248,33 @@ const warStateEnvelopeSchema = z.object({
     state: z.string().default('notInWar'),
 });
 
-export const activeWarResponseSchema = z.object({
-    state: z.string().default('notInWar'),
-    teamSize: z.number().int().default(0),
-    attacksPerMember: z.number().int().optional(),
-    preparationStartTime: z.string().optional(),
-    startTime: z.string().optional(),
-    endTime: z.string().optional(),
-    clan: warClanSchema,
-    opponent: warClanSchema,
-});
+export const activeWarResponseSchema = z
+    .object({
+        state: z.string().default('notInWar'),
+        teamSize: z.number().int().default(0),
+        attacksPerMember: z.number().int().optional(),
+        preparationStartTime: z.string().optional(),
+        startTime: z.string().optional(),
+        endTime: z.string().optional(),
+        clan: warClanSchema,
+        opponent: warClanSchema,
+    })
+    .superRefine((data, ctx) => {
+        if (data.state === 'notInWar') {
+            return;
+        }
+
+        const timeFields = ['preparationStartTime', 'startTime', 'endTime'] as const;
+        for (const field of timeFields) {
+            if (!isValidPositiveApiTime(data[field])) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: [field],
+                    message: REQUIRED_API_TIME_ERROR,
+                });
+            }
+        }
+    });
 
 type ParsedWarClan = z.output<typeof warClanSchema>;
 type ParsedActiveWar = z.output<typeof activeWarResponseSchema>;
@@ -306,7 +362,9 @@ function mapClanwarHeader(
         [tag1, tag2] = [tag2, tag1];
     }
 
-    if (clanTag !== tag1 && clanTag !== tag2) {
+    const clanMatches = tagsMatchIgnoreCase(raw.clan.tag, clanTag);
+    const opponentMatches = tagsMatchIgnoreCase(raw.opponent.tag, clanTag);
+    if (!clanMatches && !opponentMatches) {
         throw new CocApiError(
             `[CocApiClient] Invalid ${warType} war response (endpoint = ${endpoint}): tracked clan tag ${clanTag} does not match war participants (${raw.clan.tag}, ${raw.opponent.tag})`,
             {
@@ -316,7 +374,7 @@ function mapClanwarHeader(
         );
     }
 
-    const resolvedClanTag = clanTag === tag1 ? tag1 : tag2;
+    const resolvedClanTag = clanMatches ? raw.clan.tag : raw.opponent.tag;
     const warUID = `${resolvedClanTag}_${tag1}_${tag2}_${prepTime}`;
 
     return {
@@ -347,7 +405,7 @@ export function parseCurrentWarResponse(
     const parsed = parseWithSchema(activeWarResponseSchema, raw, endpoint, 'currentwar response');
     const clanwar = mapClanwarHeader(parsed, WAR_TYPES.regular, clanTag, endpoint);
 
-    const clanIsTarget = parsed.clan.tag === clanTag;
+    const clanIsTarget = tagsMatchIgnoreCase(parsed.clan.tag, clanTag);
     const homeRaw = clanIsTarget ? parsed.clan : parsed.opponent;
     const opponentRaw = clanIsTarget ? parsed.opponent : parsed.clan;
 
@@ -364,10 +422,15 @@ export function parseCwlWarResponse(
     targetClanTag: string,
     endpoint: string,
 ): CompleteClanwarData | null {
+    const envelope = parseWithSchema(warStateEnvelopeSchema, raw, endpoint, 'CWL war response');
+    if (envelope.state === 'notInWar') {
+        return null;
+    }
+
     const parsed = parseWithSchema(activeWarResponseSchema, raw, endpoint, 'CWL war response');
 
-    const clanIsTarget = parsed.clan.tag === targetClanTag;
-    const opponentIsTarget = parsed.opponent.tag === targetClanTag;
+    const clanIsTarget = tagsMatchIgnoreCase(parsed.clan.tag, targetClanTag);
+    const opponentIsTarget = tagsMatchIgnoreCase(parsed.opponent.tag, targetClanTag);
     if (!clanIsTarget && !opponentIsTarget) {
         return null;
     }
@@ -384,25 +447,42 @@ export function parseCwlWarResponse(
 }
 
 export const raidMemberSchema = z.object({
-    tag: z.string().default('unknown'),
+    tag: requiredTagSchema,
     name: z.string().nullish(),
     attacks: z.number().int().default(0),
     bonusAttackLimit: z.number().int().default(0),
     capitalResourcesLooted: z.number().int().default(0),
 });
 
-export const raidSeasonSchema = z.object({
-    state: z.string().default(''),
-    startTime: z.string().optional(),
-    endTime: z.string().optional(),
-    capitalTotalLoot: z.number().int().default(0),
-    raidsCompleted: z.number().int().default(0),
-    totalAttacks: z.number().int().default(0),
-    enemyDistrictsDestroyed: z.number().int().default(0),
-    offensiveReward: z.number().int().default(0),
-    defensiveReward: z.number().int().default(0),
-    members: z.array(raidMemberSchema).optional(),
-});
+export const raidSeasonSchema = z
+    .object({
+        state: z.string().default(''),
+        startTime: z.string().optional(),
+        endTime: z.string().optional(),
+        capitalTotalLoot: z.number().int().default(0),
+        raidsCompleted: z.number().int().default(0),
+        totalAttacks: z.number().int().default(0),
+        enemyDistrictsDestroyed: z.number().int().default(0),
+        offensiveReward: z.number().int().default(0),
+        defensiveReward: z.number().int().default(0),
+        members: z.array(raidMemberSchema).optional(),
+    })
+    .superRefine((data, ctx) => {
+        if (data.state === 'scheduled') {
+            return;
+        }
+
+        const timeFields = ['startTime', 'endTime'] as const;
+        for (const field of timeFields) {
+            if (!isValidPositiveApiTime(data[field])) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: [field],
+                    message: REQUIRED_API_TIME_ERROR,
+                });
+            }
+        }
+    });
 
 export const raidSeasonsResponseSchema = z.object({
     items: z.array(raidSeasonSchema),
@@ -468,13 +548,13 @@ export function parseRaidSeasonsResponse(
 }
 
 export const cwlMemberSchema = z.object({
-    tag: z.string().default(''),
+    tag: requiredTagSchema,
     name: z.string().default('Unknown'),
     townHallLevel: z.number().int().default(0),
 });
 
 export const cwlClanSchema = z.object({
-    tag: z.string().default('unknown'),
+    tag: requiredTagSchema,
     members: z.array(cwlMemberSchema).default([]),
 });
 

@@ -118,7 +118,7 @@ ClashBot — автономный сервис мониторинга клано
 | `getCompleteClanwarData` | `GET /clans/{tag}/currentwar` | `state === 'notInWar'` → `null`; `403` пробрасывается как `CocApiError` |
 | `getCompleteClanwarsLeagueData` | `GET /clans/{tag}/currentwar/leaguegroup` + раунды `GET /clanwarleagues/wars/{warTag}` | `404` на группе или неактивном сезоне → `null`; пропускает `warTag === '#0'` и выбирает первый найденный раунд с участием целевого клана |
 
-Все ответы `200 OK` валидируются схемами `zod` (`src/api/schemas.ts`). Ошибки классифицируются в `CocApiError` (`src/api/errors.ts`) со следующими `kind`:
+Все ответы `200 OK` валидируются схемами `zod` (`src/api/schemas.ts`) до любых записей в SQLite и генерации доменных событий: обязательные теги кланов, игроков и защитников должны быть непустыми и начинаться с `#` (без подстановок `'unknown'`/`''`), `getCompleteClanData` сверяет `clan.tag` с запрошенным тегом без учёта регистра, а для активных войн (`preparation`, `inWar`, `warEnded`) и не-`scheduled` рейдовых сезонов требуются валидные ненулевые временные метки (`parseApiTimeToUnix(...) > 0`); для `notInWar`, `scheduled` и необязательных декоративных полей сохраняется мягкая обработка. Ошибки классифицируются в `CocApiError` (`src/api/errors.ts`) со следующими `kind`:
 - **Повторяемые (`retryable: true`)**: `network`, `timeout`, `rate_limit` (HTTP `429` с разбором заголовка `Retry-After`), `server_error` (`5xx`).
 - **Неповторяемые (`retryable: false`)**: `forbidden` (`403`), `not_found` (`404`), `unexpected_status`, `invalid_json`, `invalid_schema`.
 

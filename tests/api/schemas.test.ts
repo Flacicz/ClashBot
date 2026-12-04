@@ -54,13 +54,14 @@ describe('CoC API zod schemas and domain mappers', () => {
                         donationsReceived: 900,
                     },
                     {
-                        // Minimal member uses C++ defaults
+                        // Minimal member keeps soft defaults for decorative fields, requires valid tag
+                        tag: '#P2',
                         name: 'Player Two',
                     },
                 ],
             };
 
-            const result = parseClanResponse(payload, '/clans/%23CLAN');
+            const result = parseClanResponse(payload, '/clans/%23CLAN', '#CLAN');
 
             expect(result.clan).toEqual({
                 tag: '#CLAN',
@@ -97,7 +98,7 @@ describe('CoC API zod schemas and domain mappers', () => {
 
             expect(result.players).toEqual([
                 { tag: '#P1', name: 'Player One', clanTag: '#CLAN' },
-                { tag: 'unknown', name: 'Player Two', clanTag: '#CLAN' },
+                { tag: '#P2', name: 'Player Two', clanTag: '#CLAN' },
             ]);
 
             expect(result.playerSnapshots).toEqual([
@@ -116,7 +117,7 @@ describe('CoC API zod schemas and domain mappers', () => {
                     donationsReceived: 900,
                 },
                 {
-                    playerTag: 'unknown',
+                    playerTag: '#P2',
                     clanTag: '#CLAN',
                     role: 'member',
                     townHallLevel: 1,
@@ -141,36 +142,71 @@ describe('CoC API zod schemas and domain mappers', () => {
                     clanCapital: {},
                     capitalLeague: {},
                     warLeague: {},
-                    memberList: [{ league: {}, builderBaseLeague: {} }],
+                    memberList: [{ tag: '#M1', league: {}, builderBaseLeague: {} }],
                 },
                 '/clans/%23MIN',
+                '#min',
             );
 
+            expect(result.clan.tag).toBe('#MIN');
+            expect(result.clan.name).toBe('Unknown');
             expect(result.clan.locationName).toBe('International');
             expect(result.clan.chatLanguage).toBe('Not set');
             expect(result.clanSnapshot.capitalHallLevel).toBe(1);
             expect(result.clanSnapshot.capitalLeagueId).toBe(0);
             expect(result.clanSnapshot.warLeagueId).toBe(0);
+            expect(result.players[0]).toEqual({ tag: '#M1', name: 'Unknown', clanTag: '#MIN' });
             expect(result.playerSnapshots[0]?.leagueId).toBe(0);
             expect(result.playerSnapshots[0]?.builderBaseLeagueId).toBe(0);
         });
 
-        it('throws CocApiError(invalid_schema) when tag or memberList is missing or has wrong types', () => {
+        it('throws CocApiError(invalid_schema) when clan.tag does not match requested expectedClanTag', () => {
+            let caught: unknown;
+            try {
+                parseClanResponse(
+                    { tag: '#OTHER', memberList: [{ tag: '#P1' }] },
+                    '/clans/%23CLAN',
+                    '#CLAN',
+                );
+            } catch (err) {
+                caught = err;
+            }
+
+            expect(caught).toBeInstanceOf(CocApiError);
+            expect((caught as CocApiError).kind).toBe('invalid_schema');
+            expect((caught as CocApiError).retryable).toBe(false);
+            expect((caught as CocApiError).message).toContain('does not match requested clan tag');
+        });
+
+        it('throws CocApiError(invalid_schema) when tag, member tag, or memberList is missing or invalid', () => {
             for (const bad of [
                 {},
                 { tag: '#CLAN' },
+                { tag: '', memberList: [] },
+                { tag: '#', memberList: [] },
+                { tag: 'unknown', memberList: [] },
+                { tag: 'CLAN', memberList: [] },
+                { tag: '#CL AN', memberList: [] },
                 { tag: '#CLAN', memberList: 'not-an-array' },
                 { tag: 123, memberList: [] },
                 { tag: '#CLAN', members: '42', memberList: [] },
-                { tag: '#CLAN', memberList: [{ townHallLevel: '16' }] },
+                { tag: '#CLAN', memberList: [{ name: 'No Tag' }] },
+                { tag: '#CLAN', memberList: [{ tag: '' }] },
+                { tag: '#CLAN', memberList: [{ tag: '#' }] },
+                { tag: '#CLAN', memberList: [{ tag: 'unknown' }] },
+                { tag: '#CLAN', memberList: [{ tag: 'P1' }] },
+                { tag: '#CLAN', memberList: [{ tag: '#P1 ' }] },
+                { tag: '#CLAN', memberList: [{ tag: '#P1', townHallLevel: '16' }] },
             ]) {
                 let caught: unknown;
                 try {
-                    parseClanResponse(bad, '/clans/%23CLAN');
+                    parseClanResponse(bad, '/clans/%23CLAN', '#CLAN');
                 } catch (err) {
                     caught = err;
                 }
-                expect(caught).toBeInstanceOf(CocApiError);
+                expect(caught, `Expected invalid_schema for ${JSON.stringify(bad)}`).toBeInstanceOf(
+                    CocApiError,
+                );
                 expect((caught as CocApiError).kind).toBe('invalid_schema');
                 expect((caught as CocApiError).retryable).toBe(false);
             }
@@ -412,6 +448,8 @@ describe('CoC API zod schemas and domain mappers', () => {
                 state: 'inWar',
                 teamSize: 10,
                 preparationStartTime: '20240101T000000.000Z',
+                startTime: '20240102T000000.000Z',
+                endTime: '20240103T000000.000Z',
                 clan: { tag: '#OTHER1', name: 'Other 1', members: [] },
                 opponent: { tag: '#OTHER2', name: 'Other 2', members: [] },
             };
@@ -426,17 +464,112 @@ describe('CoC API zod schemas and domain mappers', () => {
             expect(caught).toBeInstanceOf(CocApiError);
             expect((caught as CocApiError).kind).toBe('invalid_schema');
             expect((caught as CocApiError).retryable).toBe(false);
+            expect((caught as CocApiError).message).toContain('does not match war participants');
         });
 
-        it('throws CocApiError(invalid_schema) for active war missing clan/opponent or wrong types', () => {
-            for (const bad of [
+        it('parses preparation war with valid timestamps and decorative defaults', () => {
+            const payload = {
+                state: 'preparation',
+                preparationStartTime: '20240101T000000.000Z',
+                startTime: '20240101T230000.000Z',
+                endTime: '20240102T230000.000Z',
+                clan: { tag: '#A', members: [{ tag: '#P1' }] },
+                opponent: { tag: '#B', members: [{ tag: '#P2' }] },
+            };
+
+            const result = parseCurrentWarResponse(payload, '#A', '/clans/%23A/currentwar');
+            expect(result).not.toBeNull();
+            expect(result?.clanwar.state).toBe('preparation');
+            expect(result?.clanwar.preparationStartTime).toBe(1704067200);
+            expect(result?.clanwar.startTime).toBe(1704150000);
+            expect(result?.clanwar.endTime).toBe(1704236400);
+            expect(result?.clans[0].clanName).toBe('Unknown');
+            expect(result?.members[0][0]?.playerName).toBe('Unknown');
+        });
+
+        it('throws CocApiError(invalid_schema) for active war with invalid tags or missing/zero timestamps', () => {
+            const validBase = {
+                state: 'inWar',
+                teamSize: 10,
+                preparationStartTime: '20240101T000000.000Z',
+                startTime: '20240102T000000.000Z',
+                endTime: '20240103T000000.000Z',
+                clan: {
+                    tag: '#A',
+                    members: [
+                        {
+                            tag: '#P1',
+                            attacks: [{ defenderTag: '#P2', stars: 3 }],
+                        },
+                    ],
+                },
+                opponent: {
+                    tag: '#B',
+                    members: [{ tag: '#P2' }],
+                },
+            };
+
+            const invalidPayloads: unknown[] = [
                 { state: 'inWar', clan: { tag: '#A' } },
-                { state: 'inWar', teamSize: '15', clan: {}, opponent: {} },
-                { state: 'inWar', clan: { destructionPercentage: '85.5' }, opponent: {} },
-            ]) {
-                expect(() => parseCurrentWarResponse(bad, '#A', '/clans/%23A/currentwar')).toThrow(
+                { state: 'inWar', teamSize: '15', clan: { tag: '#A' }, opponent: { tag: '#B' } },
+                {
+                    ...validBase,
+                    clan: { ...validBase.clan, destructionPercentage: '85.5' },
+                },
+                // Missing or invalid clan/opponent tags
+                { ...validBase, clan: { members: [] } },
+                { ...validBase, clan: { tag: 'unknown', members: [] } },
+                { ...validBase, opponent: { tag: '', members: [] } },
+                { ...validBase, opponent: { tag: '#', members: [] } },
+                // Missing or invalid member tags
+                { ...validBase, clan: { tag: '#A', members: [{}] } },
+                { ...validBase, clan: { tag: '#A', members: [{ tag: 'unknown' }] } },
+                { ...validBase, opponent: { tag: '#B', members: [{ tag: 'P2' }] } },
+                // Missing or invalid attack defenderTag
+                {
+                    ...validBase,
+                    clan: {
+                        tag: '#A',
+                        members: [{ tag: '#P1', attacks: [{ stars: 3 }] }],
+                    },
+                },
+                {
+                    ...validBase,
+                    clan: {
+                        tag: '#A',
+                        members: [{ tag: '#P1', attacks: [{ defenderTag: 'unknown', stars: 3 }] }],
+                    },
+                },
+                {
+                    ...validBase,
+                    clan: {
+                        tag: '#A',
+                        members: [{ tag: '#P1', attacks: [{ defenderTag: '', stars: 3 }] }],
+                    },
+                },
+                // Missing, zero, or malformed timestamps across active states
+                { ...validBase, state: 'preparation', preparationStartTime: undefined },
+                { ...validBase, state: 'preparation', startTime: '00000000T00000' },
+                { ...validBase, state: 'preparation', endTime: '19700101T000000.000Z' },
+                { ...validBase, state: 'inWar', startTime: undefined },
+                { ...validBase, state: 'inWar', endTime: 'not-a-timestamp' },
+                { ...validBase, state: 'inWar', preparationStartTime: '20240101T000000.abcZ' },
+                { ...validBase, state: 'warEnded', endTime: undefined },
+                { ...validBase, state: 'warEnded', preparationStartTime: '' },
+            ];
+
+            for (const bad of invalidPayloads) {
+                let caught: unknown;
+                try {
+                    parseCurrentWarResponse(bad, '#A', '/clans/%23A/currentwar');
+                } catch (err) {
+                    caught = err;
+                }
+                expect(caught, `Expected invalid_schema for ${JSON.stringify(bad)}`).toBeInstanceOf(
                     CocApiError,
                 );
+                expect((caught as CocApiError).kind).toBe('invalid_schema');
+                expect((caught as CocApiError).retryable).toBe(false);
             }
         });
     });
@@ -518,13 +651,48 @@ describe('CoC API zod schemas and domain mappers', () => {
             });
         });
 
-        it('returns null when tracked clan is not in the CWL war', () => {
+        it('returns null when state is notInWar or tracked clan is not in the CWL war', () => {
+            expect(
+                parseCwlWarResponse({ state: 'notInWar' }, '#OUR', '/clanwarleagues/wars/%23WAR1'),
+            ).toBeNull();
+
             const payload = {
                 state: 'inWar',
+                preparationStartTime: '20240101T000000.000Z',
+                startTime: '20240102T000000.000Z',
+                endTime: '20240103T000000.000Z',
                 clan: { tag: '#OTHER1' },
                 opponent: { tag: '#OTHER2' },
             };
             expect(parseCwlWarResponse(payload, '#OUR', '/clanwarleagues/wars/%23WAR1')).toBeNull();
+        });
+
+        it('throws CocApiError(invalid_schema) for active CWL war with missing/zero timestamps or invalid tags', () => {
+            const validCwlWar = {
+                state: 'inWar',
+                preparationStartTime: '20240101T000000.000Z',
+                startTime: '20240102T000000.000Z',
+                endTime: '20240103T000000.000Z',
+                clan: { tag: '#OUR', members: [{ tag: '#P1' }] },
+                opponent: { tag: '#ENEMY', members: [{ tag: '#E1' }] },
+            };
+
+            for (const bad of [
+                { ...validCwlWar, startTime: undefined },
+                { ...validCwlWar, endTime: '00000000T00000' },
+                { ...validCwlWar, clan: { tag: 'unknown', members: [] } },
+                { ...validCwlWar, opponent: { tag: '#ENEMY', members: [{ tag: '' }] } },
+            ]) {
+                let caught: unknown;
+                try {
+                    parseCwlWarResponse(bad, '#OUR', '/clanwarleagues/wars/%23WAR1');
+                } catch (err) {
+                    caught = err;
+                }
+                expect(caught).toBeInstanceOf(CocApiError);
+                expect((caught as CocApiError).kind).toBe('invalid_schema');
+                expect((caught as CocApiError).retryable).toBe(false);
+            }
         });
     });
 
@@ -550,7 +718,7 @@ describe('CoC API zod schemas and domain mappers', () => {
                                 bonusAttackLimit: 1,
                                 capitalResourcesLooted: 32000,
                             },
-                            {},
+                            { tag: '#P2' },
                         ],
                     },
                 ],
@@ -582,7 +750,7 @@ describe('CoC API zod schemas and domain mappers', () => {
                         bonusAttack: 1,
                         totalLoot: 32000,
                     },
-                    { playerTag: 'unknown', attacksCount: 0, bonusAttack: 0, totalLoot: 0 },
+                    { playerTag: '#P2', attacksCount: 0, bonusAttack: 0, totalLoot: 0 },
                 ],
             });
         });
@@ -635,23 +803,45 @@ describe('CoC API zod schemas and domain mappers', () => {
             expect(result).toBeNull();
         });
 
-        it('returns null for scheduled raid season even without members array', () => {
-            const result = parseRaidSeasonsResponse(
+        it('returns null for scheduled raid season even without members array or valid timestamps', () => {
+            for (const scheduled of [
                 { items: [{ state: 'scheduled' }] },
-                '#CLAN',
-                '/clans/%23CLAN/capitalraidseasons?limit=1',
-            );
-            expect(result).toBeNull();
+                { items: [{ state: 'scheduled', startTime: '00000000T00000', endTime: '' }] },
+            ]) {
+                const result = parseRaidSeasonsResponse(
+                    scheduled,
+                    '#CLAN',
+                    '/clans/%23CLAN/capitalraidseasons?limit=1',
+                );
+                expect(result).toBeNull();
+            }
         });
 
-        it('throws CocApiError(invalid_schema) for missing items, missing members, or wrong types', () => {
+        it('throws CocApiError(invalid_schema) for missing items, missing members, invalid tags, or invalid/zero timestamps', () => {
+            const validSeason = {
+                state: 'ongoing',
+                startTime: '20240101T000000.000Z',
+                endTime: '20240104T000000.000Z',
+                members: [{ tag: '#P1' }],
+            };
+
             for (const bad of [
                 {},
                 { items: 'not-an-array' },
                 { items: [{ state: 'ongoing' }] },
+                { items: [{ ...validSeason, members: undefined }] },
                 { items: [{ state: 1, members: [] }] },
-                { items: [{ state: 'ongoing', members: [{ attacks: '6' }] }] },
-                { items: [{ state: 'ongoing', members: [{ tag: '#P1', name: 123 }] }] },
+                { items: [{ ...validSeason, startTime: undefined }] },
+                { items: [{ ...validSeason, endTime: undefined }] },
+                { items: [{ ...validSeason, startTime: '00000000T00000' }] },
+                { items: [{ ...validSeason, endTime: '19700101T000000.000Z' }] },
+                { items: [{ ...validSeason, state: 'ended', startTime: 'invalid' }] },
+                { items: [{ ...validSeason, members: [{}] }] },
+                { items: [{ ...validSeason, members: [{ tag: 'unknown' }] }] },
+                { items: [{ ...validSeason, members: [{ tag: '' }] }] },
+                { items: [{ ...validSeason, members: [{ tag: '#' }] }] },
+                { items: [{ ...validSeason, members: [{ tag: '#P1', attacks: '6' }] }] },
+                { items: [{ ...validSeason, members: [{ tag: '#P1', name: 123 }] }] },
             ]) {
                 let caught: unknown;
                 try {
@@ -663,7 +853,9 @@ describe('CoC API zod schemas and domain mappers', () => {
                 } catch (err) {
                     caught = err;
                 }
-                expect(caught).toBeInstanceOf(CocApiError);
+                expect(caught, `Expected invalid_schema for ${JSON.stringify(bad)}`).toBeInstanceOf(
+                    CocApiError,
+                );
                 expect((caught as CocApiError).kind).toBe('invalid_schema');
                 expect((caught as CocApiError).retryable).toBe(false);
             }
@@ -688,7 +880,7 @@ describe('CoC API zod schemas and domain mappers', () => {
                 clans: [
                     {
                         tag: '#C1',
-                        members: [{ tag: '#P1', name: 'One', townHallLevel: 16 }, {}],
+                        members: [{ tag: '#P1', name: 'One', townHallLevel: 16 }, { tag: '#P2' }],
                     },
                 ],
                 rounds: [{ warTags: ['#W1', '#0'] }],
@@ -711,7 +903,7 @@ describe('CoC API zod schemas and domain mappers', () => {
                         seasonId: '2026-08',
                     },
                     {
-                        playerTag: '',
+                        playerTag: '#P2',
                         playerName: 'Unknown',
                         townhallLevel: 0,
                         clanTag: '#C1',
@@ -722,7 +914,7 @@ describe('CoC API zod schemas and domain mappers', () => {
             });
         });
 
-        it('throws CocApiError(invalid_schema) when season or rounds are missing or malformed', () => {
+        it('throws CocApiError(invalid_schema) when season, rounds, clan tag, or member tag are missing or malformed', () => {
             for (const bad of [
                 { state: 'inWar', season: '2026-08' },
                 { state: 'inWar', rounds: [] },
@@ -731,12 +923,50 @@ describe('CoC API zod schemas and domain mappers', () => {
                     state: 'inWar',
                     season: '2026-08',
                     rounds: [],
-                    clans: [{ members: [{ townHallLevel: '16' }] }],
+                    clans: [{ members: [{ tag: '#P1' }] }],
+                },
+                {
+                    state: 'inWar',
+                    season: '2026-08',
+                    rounds: [],
+                    clans: [{ tag: 'unknown', members: [] }],
+                },
+                {
+                    state: 'inWar',
+                    season: '2026-08',
+                    rounds: [],
+                    clans: [{ tag: '#C1', members: [{}] }],
+                },
+                {
+                    state: 'inWar',
+                    season: '2026-08',
+                    rounds: [],
+                    clans: [{ tag: '#C1', members: [{ tag: '' }] }],
+                },
+                {
+                    state: 'inWar',
+                    season: '2026-08',
+                    rounds: [],
+                    clans: [{ tag: '#C1', members: [{ tag: 'unknown' }] }],
+                },
+                {
+                    state: 'inWar',
+                    season: '2026-08',
+                    rounds: [],
+                    clans: [{ tag: '#C1', members: [{ tag: '#P1', townHallLevel: '16' }] }],
                 },
             ]) {
-                expect(() =>
-                    parseCwlLeagueGroupResponse(bad, '#C1', '/clans/%23C1/currentwar/leaguegroup'),
-                ).toThrow(CocApiError);
+                let caught: unknown;
+                try {
+                    parseCwlLeagueGroupResponse(bad, '#C1', '/clans/%23C1/currentwar/leaguegroup');
+                } catch (err) {
+                    caught = err;
+                }
+                expect(caught, `Expected invalid_schema for ${JSON.stringify(bad)}`).toBeInstanceOf(
+                    CocApiError,
+                );
+                expect((caught as CocApiError).kind).toBe('invalid_schema');
+                expect((caught as CocApiError).retryable).toBe(false);
             }
         });
     });

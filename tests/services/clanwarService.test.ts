@@ -1449,4 +1449,85 @@ describe('ClanwarService', () => {
         expect(cwlEndedResult.events).toHaveLength(1);
         expect(cwlEndedResult.events[0]?.type).toBe(APPLICATION_EVENT_TYPES.cwlRoundEnded);
     });
+
+    it('rejects active war payloads with missing/zero timestamps or invalid tags before SQLite writes and events', async () => {
+        const { db, clock, clansRepo, clanwarRepo, subscriptionRepo, domainEventsRepo } =
+            setup(1_704_200_000);
+        const txManager = new TransactionManager(db);
+        const recorder = new DomainEventRecorder(
+            new DomainEventPayloadSerializer(),
+            subscriptionRepo,
+            domainEventsRepo,
+        );
+
+        clansRepo.insertMinimalClan(CLAN_TAG);
+        subscriptionRepo.saveTelegramChat(-1001, 0, 'Players');
+        subscriptionRepo.subscribeToChat(-1001, 0, CLAN_TAG, 'players');
+
+        let rawPayload: unknown;
+        const apiClient: ClanwarApiClient = {
+            getCompleteClanwarData: (clanTag) => {
+                try {
+                    return Promise.resolve(
+                        parseCurrentWarResponse(
+                            rawPayload,
+                            clanTag,
+                            `/clans/${encodeURIComponent(clanTag)}/currentwar`,
+                        ),
+                    );
+                } catch (error: unknown) {
+                    return Promise.reject(
+                        error instanceof Error ? error : new Error(String(error)),
+                    );
+                }
+            },
+        };
+        const service = new ClanwarService(clanwarRepo, apiClient, txManager, recorder, clock);
+
+        const invalidPayloads: unknown[] = [
+            {
+                state: 'inWar',
+                teamSize: 10,
+                preparationStartTime: '20240101T000000.000Z',
+                startTime: '00000000T00000',
+                endTime: '20240103T000000.000Z',
+                clan: { tag: CLAN_TAG, members: [{ tag: '#P1' }] },
+                opponent: { tag: OPPONENT_TAG, members: [{ tag: '#E1' }] },
+            },
+            {
+                state: 'warEnded',
+                teamSize: 10,
+                preparationStartTime: '20240101T000000.000Z',
+                startTime: '20240102T000000.000Z',
+                endTime: '20240103T000000.000Z',
+                clan: {
+                    tag: CLAN_TAG,
+                    members: [{ tag: '#P1', attacks: [{ defenderTag: 'unknown', stars: 3 }] }],
+                },
+                opponent: { tag: OPPONENT_TAG, members: [{ tag: '#E1' }] },
+            },
+            {
+                state: 'preparation',
+                teamSize: 10,
+                preparationStartTime: '20240101T000000.000Z',
+                startTime: '20240101T230000.000Z',
+                endTime: '20240102T230000.000Z',
+                clan: { tag: CLAN_TAG, members: [{}] },
+                opponent: { tag: OPPONENT_TAG, members: [{ tag: '#E1' }] },
+            },
+        ];
+
+        for (const payload of invalidPayloads) {
+            rawPayload = payload;
+            const result = await service.updateData(CLAN_TAG);
+            expect(result.successFlag).toBe(false);
+            expect(result.events).toEqual([]);
+        }
+
+        expect(tableRowCount(db, 'wars')).toBe(0);
+        expect(tableRowCount(db, 'war_clans')).toBe(0);
+        expect(tableRowCount(db, 'war_members')).toBe(0);
+        expect(tableRowCount(db, 'attacks')).toBe(0);
+        expect(tableRowCount(db, 'domain_events')).toBe(0);
+    });
 });

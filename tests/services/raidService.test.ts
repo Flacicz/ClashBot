@@ -2,7 +2,11 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { CocApiError, type CompleteRaidData } from '../../src/api/index.js';
+import {
+    CocApiError,
+    type CompleteRaidData,
+    parseRaidSeasonsResponse,
+} from '../../src/api/index.js';
 import { FakeClock } from '../../src/common/clock.js';
 import { AbortError } from '../../src/common/errors.js';
 import {
@@ -913,5 +917,85 @@ describe('RaidService', () => {
         expect(rows[2]?.message_text).not.toContain('EarlyLeaver');
         expect(rows[2]?.message_text).not.toContain('FinishedBase');
         expect(rows[2]?.message_text).not.toContain('FinishedBonus');
+    });
+
+    it('rejects raid payloads with invalid/zero timestamps or missing/unknown member tags before SQLite writes and events', async () => {
+        const { db, clock, clansRepo, raidRepo, subscriptionRepo, domainEventsRepo } =
+            setup(1_704_200_000);
+        const txManager = new TransactionManager(db);
+        const recorder = new DomainEventRecorder(
+            new DomainEventPayloadSerializer(),
+            subscriptionRepo,
+            domainEventsRepo,
+        );
+
+        clansRepo.insertMinimalClan(CLAN_TAG);
+        subscriptionRepo.saveTelegramChat(-1001, 0, 'Players');
+        subscriptionRepo.subscribeToChat(-1001, 0, CLAN_TAG, 'players');
+
+        let rawPayload: unknown;
+        const apiClient: RaidApiClient = {
+            getCompleteRaidData: (clanTag) => {
+                try {
+                    return Promise.resolve(
+                        parseRaidSeasonsResponse(
+                            rawPayload,
+                            clanTag,
+                            `/clans/${encodeURIComponent(clanTag)}/capitalraidseasons?limit=1`,
+                        ),
+                    );
+                } catch (error: unknown) {
+                    return Promise.reject(
+                        error instanceof Error ? error : new Error(String(error)),
+                    );
+                }
+            },
+        };
+        const service = new RaidService(clansRepo, raidRepo, apiClient, txManager, recorder, clock);
+
+        const invalidPayloads: unknown[] = [
+            {
+                items: [
+                    {
+                        state: 'ongoing',
+                        startTime: '00000000T00000',
+                        endTime: '20240104T000000.000Z',
+                        members: [{ tag: '#P1', attacks: 5 }],
+                    },
+                ],
+            },
+            {
+                items: [
+                    {
+                        state: 'ended',
+                        startTime: '20240101T000000.000Z',
+                        endTime: '20240104T000000.000Z',
+                        members: [{ tag: 'unknown', attacks: 6 }],
+                    },
+                ],
+            },
+            {
+                items: [
+                    {
+                        state: 'ended',
+                        startTime: '20240101T000000.000Z',
+                        endTime: '20240104T000000.000Z',
+                        members: [{ name: 'Missing Tag', attacks: 3 }],
+                    },
+                ],
+            },
+        ];
+
+        for (const payload of invalidPayloads) {
+            rawPayload = payload;
+            const result = await service.updateData(CLAN_TAG);
+            expect(result.successFlag).toBe(false);
+            expect(result.events).toEqual([]);
+        }
+
+        expect(tableRowCount(db, 'clan_raids')).toBe(0);
+        expect(tableRowCount(db, 'player_raid_snapshots')).toBe(0);
+        expect(tableRowCount(db, 'players')).toBe(0);
+        expect(tableRowCount(db, 'domain_events')).toBe(0);
     });
 });

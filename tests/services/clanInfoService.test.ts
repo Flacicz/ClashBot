@@ -2,7 +2,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { CocApiError, type CompleteClanData } from '../../src/api/index.js';
+import { CocApiError, type CompleteClanData, parseClanResponse } from '../../src/api/index.js';
 import { AbortError } from '../../src/common/errors.js';
 import {
     ClansRepo,
@@ -804,5 +804,115 @@ describe('detectRoleChanges', () => {
         );
 
         expect(result.changes).toEqual([]);
+    });
+});
+
+describe('ClanInfoService schema validation integration', () => {
+    const openDatabases: Database[] = [];
+
+    afterEach(() => {
+        while (openDatabases.length > 0) {
+            openDatabases.pop()?.close();
+        }
+    });
+
+    it('rejects mismatched clan tag or missing/unknown member tags before SQLite writes and event generation', async () => {
+        const db = new Database(':memory:');
+        openDatabases.push(db);
+        const txManager = new TransactionManager(db);
+        new MigratorManager(db, txManager).migrate(REAL_MIGRATIONS_PATH);
+
+        const clansRepo = new ClansRepo(db);
+        const subscriptionRepo = new SubscriptionRepo(db);
+        const domainEventsRepo = new DomainEventsRepo(db);
+        const recorder = new DomainEventRecorder(
+            new DomainEventPayloadSerializer(),
+            subscriptionRepo,
+            domainEventsRepo,
+        );
+
+        subscriptionRepo.saveTelegramChat(-1001, 0, 'Players');
+        clansRepo.insertMinimalClan(CLAN_TAG);
+        subscriptionRepo.subscribeToChat(-1001, 0, CLAN_TAG, 'players');
+
+        let rawPayload: unknown = {
+            tag: CLAN_TAG,
+            name: 'Valid Clan',
+            members: 1,
+            memberList: [{ tag: '#P1', name: 'Alice', role: 'leader' }],
+        };
+        const apiClient: ClanInfoApiClient = {
+            getCompleteClanData: (clanTag) => {
+                try {
+                    return Promise.resolve(
+                        parseClanResponse(
+                            rawPayload,
+                            `/clans/${encodeURIComponent(clanTag)}`,
+                            clanTag,
+                        ),
+                    );
+                } catch (error: unknown) {
+                    return Promise.reject(
+                        error instanceof Error ? error : new Error(String(error)),
+                    );
+                }
+            },
+        };
+        const service = new ClanInfoService(clansRepo, apiClient, txManager, recorder);
+
+        // Initial valid sync populates baseline state
+        const initial = await service.updateData(CLAN_TAG);
+        expect(initial.successFlag).toBe(true);
+        const baselineSnapshots = db.connection
+            .prepare<[], { count: number }>('SELECT COUNT(*) AS count FROM clan_snapshots;')
+            .get()?.count;
+        const baselinePlayerSnapshots = db.connection
+            .prepare<[], { count: number }>('SELECT COUNT(*) AS count FROM player_snapshots;')
+            .get()?.count;
+
+        // 1. Response clan.tag does not match requested clanTag
+        rawPayload = {
+            tag: '#OTHER_CLAN',
+            name: 'Wrong Clan',
+            members: 0,
+            memberList: [],
+        };
+        const mismatchedResult = await service.updateData(CLAN_TAG);
+        expect(mismatchedResult.successFlag).toBe(false);
+        expect(mismatchedResult.events).toEqual([]);
+
+        // 2. Member list contains missing or 'unknown' tag
+        for (const badMembers of [
+            [{ name: 'Nameless' }],
+            [{ tag: 'unknown', name: 'Placeholder' }],
+        ]) {
+            rawPayload = {
+                tag: CLAN_TAG,
+                name: 'Corrupted Clan',
+                members: badMembers.length,
+                memberList: badMembers,
+            };
+            const badResult = await service.updateData(CLAN_TAG);
+            expect(badResult.successFlag).toBe(false);
+            expect(badResult.events).toEqual([]);
+        }
+
+        // Verify SQLite state and domain_events were never modified by invalid responses
+        expect(
+            db.connection
+                .prepare<[], { count: number }>('SELECT COUNT(*) AS count FROM clan_snapshots;')
+                .get()?.count,
+        ).toBe(baselineSnapshots);
+        expect(
+            db.connection
+                .prepare<[], { count: number }>('SELECT COUNT(*) AS count FROM player_snapshots;')
+                .get()?.count,
+        ).toBe(baselinePlayerSnapshots);
+        expect(clansRepo.getActiveMemberships(CLAN_TAG).map((m) => m.player.tag)).toEqual(['#P1']);
+        expect(
+            db.connection
+                .prepare<[], { count: number }>('SELECT COUNT(*) AS count FROM domain_events;')
+                .get()?.count,
+        ).toBe(0);
     });
 });

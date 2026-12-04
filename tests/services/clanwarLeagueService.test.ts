@@ -1751,4 +1751,116 @@ describe('ClanwarLeagueService', () => {
             roundNumber: 4,
         });
     });
+
+    it('rejects CWL league group or war round schema errors before any SQLite writes and events', async () => {
+        const {
+            db,
+            clock,
+            clansRepo,
+            clanwarRepo,
+            leagueRepo,
+            subscriptionRepo,
+            domainEventsRepo,
+        } = setup(1_790_000_000);
+        const txManager = new TransactionManager(db);
+        const recorder = new DomainEventRecorder(
+            new DomainEventPayloadSerializer(),
+            subscriptionRepo,
+            domainEventsRepo,
+        );
+
+        clansRepo.insertMinimalClan(CLAN_TAG);
+        subscriptionRepo.saveTelegramChat(-1001, 0, 'Players');
+        subscriptionRepo.subscribeToChat(-1001, 0, CLAN_TAG, 'players');
+
+        let scenario: 'bad-group-member' | 'bad-round-time' = 'bad-group-member';
+        const server = await startLoopbackServer(
+            (req, res) => {
+                const sendJson = (status: number, body: unknown): void => {
+                    res.statusCode = status;
+                    res.setHeader('Content-Type', 'application/json');
+                    res.end(JSON.stringify(body));
+                };
+
+                if (req.url === '/clans/%232PPLQ/currentwar/leaguegroup') {
+                    if (scenario === 'bad-group-member') {
+                        sendJson(200, {
+                            state: 'inWar',
+                            season: '2026-09',
+                            clans: [{ tag: CLAN_TAG, members: [{ name: 'No Tag' }] }],
+                            rounds: [{ warTags: ['#WAR1'] }],
+                        });
+                        return;
+                    }
+                    sendJson(200, {
+                        state: 'inWar',
+                        season: '2026-09',
+                        clans: [
+                            {
+                                tag: CLAN_TAG,
+                                members: [{ tag: '#P1', name: 'Alice', townHallLevel: 16 }],
+                            },
+                        ],
+                        rounds: [{ warTags: ['#WAR1'] }],
+                    });
+                    return;
+                }
+
+                if (req.url === '/clanwarleagues/wars/%23WAR1') {
+                    sendJson(200, {
+                        state: 'inWar',
+                        teamSize: 15,
+                        preparationStartTime: '20260901T000000.000Z',
+                        startTime: '20260902T000000.000Z',
+                        endTime: '00000000T00000',
+                        clan: { tag: CLAN_TAG, name: 'Home', members: [{ tag: '#P1' }] },
+                        opponent: { tag: '#OPP1', name: 'Opp', members: [{ tag: '#E1' }] },
+                    });
+                    return;
+                }
+
+                sendJson(404, { reason: 'notFound' });
+            },
+            { tls: true },
+        );
+
+        const apiClient = new CocApiClient({
+            token: 'test-token',
+            baseUrl: server.baseUrl,
+            ...(server.trustedDispatcher !== undefined
+                ? { dispatcher: server.trustedDispatcher }
+                : {}),
+        });
+
+        try {
+            const service = new ClanwarLeagueService(
+                clanwarRepo,
+                leagueRepo,
+                apiClient,
+                txManager,
+                recorder,
+                clock,
+            );
+
+            const groupErr = await service.updateData(CLAN_TAG);
+            expect(groupErr.successFlag).toBe(false);
+            expect(groupErr.events).toEqual([]);
+
+            scenario = 'bad-round-time';
+            const roundErr = await service.updateData(CLAN_TAG);
+            expect(roundErr.successFlag).toBe(false);
+            expect(roundErr.events).toEqual([]);
+
+            expect(tableRowCount(db, 'cwl_seasons')).toBe(0);
+            expect(tableRowCount(db, 'cwl_season_members')).toBe(0);
+            expect(tableRowCount(db, 'wars')).toBe(0);
+            expect(tableRowCount(db, 'war_clans')).toBe(0);
+            expect(tableRowCount(db, 'war_members')).toBe(0);
+            expect(tableRowCount(db, 'attacks')).toBe(0);
+            expect(tableRowCount(db, 'domain_events')).toBe(0);
+        } finally {
+            await apiClient.close();
+            await server.close();
+        }
+    });
 });

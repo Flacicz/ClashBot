@@ -269,7 +269,7 @@ export class CocApiClient implements ClashOfClansApi {
             throw error;
         }
 
-        return parseClanResponse(parsed, endpoint);
+        return parseClanResponse(parsed, endpoint, clanTag);
     }
 
     async getCompleteRaidData(

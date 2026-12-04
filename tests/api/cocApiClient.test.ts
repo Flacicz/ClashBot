@@ -388,6 +388,8 @@ describe('CocApiClient integration with loopback HTTPS server', () => {
                                 state: 'inWar',
                                 teamSize: 15,
                                 preparationStartTime: '20260801T000000.000Z',
+                                startTime: '20260802T000000.000Z',
+                                endTime: '20260803T000000.000Z',
                                 clan: { tag: '#OTHER1', name: 'Other 1', members: [] },
                                 opponent: { tag: '#OTHER2', name: 'Other 2', members: [] },
                             });
@@ -799,6 +801,48 @@ describe('CocApiClient integration with loopback HTTPS server', () => {
         expect((schemaErr as CocApiError).retryable).toBe(false);
     });
 
+    it('verifies response clan.tag matches requested clanTag (case-insensitive) in getCompleteClanData', async () => {
+        const server = trackServer(
+            await startLoopbackServer(
+                (_req, res, recorded) => {
+                    if (recorded.url === '/clans/%232pplq') {
+                        jsonResponse(res, 200, {
+                            tag: '#2PPLQ',
+                            name: 'Case Insensitive Clan',
+                            memberList: [{ tag: '#P1', name: 'Member 1' }],
+                        });
+                        return;
+                    }
+                    jsonResponse(res, 200, {
+                        tag: '#DIFFERENT',
+                        name: 'Wrong Clan',
+                        memberList: [],
+                    });
+                },
+                { tls: true },
+            ),
+        );
+
+        const client = trackClient(
+            new CocApiClient({
+                token: 'tok',
+                baseUrl: server.baseUrl,
+                ...(server.trustedDispatcher !== undefined
+                    ? { dispatcher: server.trustedDispatcher }
+                    : {}),
+            }),
+        );
+
+        const matched = await client.getCompleteClanData('#2pplq');
+        expect(matched?.clan.tag).toBe('#2PPLQ');
+        expect(matched?.players).toHaveLength(1);
+
+        const mismatchErr = await client.getCompleteClanData('#EXPECTED').catch((e: unknown) => e);
+        expect(mismatchErr).toBeInstanceOf(CocApiError);
+        expect((mismatchErr as CocApiError).kind).toBe('invalid_schema');
+        expect((mismatchErr as CocApiError).retryable).toBe(false);
+    });
+
     it('supports repeated requests and recovers cleanly after transient 500 errors', async () => {
         let attempts = 0;
         const server = trackServer(
@@ -867,6 +911,8 @@ describe('CocApiClient integration with loopback HTTPS server', () => {
                                 state: 'inWar',
                                 teamSize: 15,
                                 preparationStartTime: '20260801T000000.000Z',
+                                startTime: '20260802T000000.000Z',
+                                endTime: '20260803T000000.000Z',
                                 clan: { tag: '#CWL', name: 'Our', members: [] },
                                 opponent: { tag: '#OPP', name: 'Opp', members: [] },
                             });
