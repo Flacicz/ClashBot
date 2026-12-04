@@ -430,7 +430,7 @@ order_num ASC`) с нормализованными позициями (`ROW_NUM
 1. Добавить структуру события и ключ `getApplicationEventKey` в `src/events/applicationEvents.ts`.
 2. Обновить `DomainEventPayloadSerializer` и `zod`-схему в `DomainEventPayloadDeserializer` (сохраняя обратную
    совместимость или повышая `payload_version`).
-3. Задать аудиторию в `EventNotificationPolicy` (`src/domainEvents/eventNotificationPolicy.ts`).
+3. Задать целевую категорию уведомлений в `EventNotificationPolicy` (`src/domainEvents/eventNotificationPolicy.ts`).
 4. Генерировать событие в сервисе `src/services/` внутри транзакции через `DomainEventRecorder`.
 5. Реализовать чистый форматтер в `src/reports/` с HTML-экранированием (без прямых вызовов Telegram и записи в БД) и
    добавить тесты (включая golden-фикстуры в `tests/fixtures/golden/`, если применимо).

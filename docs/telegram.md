@@ -297,7 +297,7 @@ Telegram-слой разделён на два независимых компо
 | `guides:townhalls`                    | без аргументов                                              | `editMessageText` → сетка ратуш `MIN_TOWN_HALL..MAX_TOWN_HALL` (`7..18`, по 3 в ряд) и кнопка `🏠 В главное меню` (`menu:start`) |
 | `guides:townhall:<townHall>`          | `parseTownHall` (`7..18`)                                   | `editMessageText` → уникальные стратегии для выбранной ратуши с кнопкой `⬅️ К выбору ратуши` (при пустом списке — понятный текст об отсутствии стратегий и кнопка возврата) |
 | `guides:strategy:<townHall>:<armyId>` | `townHall` (`7..18`), `armyId`                              | `editMessageText` → список гайдов стратегии с кнопкой `⬅️ К выбору стратегий` (при пустом списке — понятный текст об отсутствии гайдов и кнопка возврата) |
-| `guides:guide:<townHall>:<guideId>`   | `townHall` (`7..18`), `guideId`                             | Проверка совместимости гайда с `townHall` (`findById(guideId, townHall)`); при отсутствии/несовместимости — персональный `answerCallbackQuery` (`show_alert: true`) без перезаписи сообщения; иначе `sendMessage` (одно HTML-сообщение с сохранением `message_thread_id`): `escapeHtml(title)\nescapeHtml(youtubeUrl)` и кнопки навигации `makeGuideNavigationKeyboard(...)` |
+| `guides:guide:<townHall>:<guideId>`   | `townHall` (`7..18`), `guideId`                             | Проверка совместимости гайда с `townHall` (`findById(guideId, townHall)`); при отсутствии/несовместимости — персональный `answerCallbackQuery` (`show_alert: true`) без перезаписи сообщения; иначе `sendMessage` (одно HTML-сообщение с сохранением `message_thread_id`): `escapeHtml(title)\nescapeHtml(youtubeUrl)` и кнопки навигации `makeGuideNavigationKeyboard(...)` (`⬅️ Другие гайды: <armyTitle>`, `⬅️ К выбору стратегий`, `🏠 В главное меню`) |
 
 Если каталог видео-гайдов недоступен (`attackGuideCatalog.isAvailable === false`), все callback'и `guides:*`
 (`guides:townhalls`, `guides:townhall:*`, `guides:strategy:*`, `guides:guide:*`) вместо навигации по гайдам выполняют
@@ -521,7 +521,9 @@ Telegram-слой разделён на два независимых компо
 
 Автоматизированные проверки (без реального Telegram API, на заглушках и временных SQLite БД) расположены в:
 
-- [`tests/telegram/`](../tests/telegram/) — команды, валидация тега и ратуш, права доступа, форумные темы, меню,
-  `callback_data`, каталог гайдов и отмена long polling;
+- [`tests/telegram/`](../tests/telegram/) — команды (включая `/war`, `/cwl`, `/raid`, `/clan`), валидация тега и ратуш,
+  права доступа, форумные темы, «Мои кланы» (свежесть данных и состояние доставки), экран настроек подписки,
+  `callback_data`, каталог гайдов (включая деградацию при недоступности), ограниченный retry обновлений и отмена long
+  polling;
 - [`tests/notifications/`](../tests/notifications/) — `TelegramGateway`, классификация ошибок `429`/`5xx`/`4xx`/`AbortError`,
   `NotificationWorker` и отмена записей при `/unlink`.
