@@ -231,9 +231,72 @@ const SAVE_CLANWAR_SQL = `
             WHEN wars.is_complete = 1 AND wars.state = 'warEnded' THEN wars.state
             ELSE excluded.state
         END,
+        war_type = CASE
+            WHEN wars.war_type = 'cwl' OR excluded.war_type = 'cwl' THEN 'cwl'
+            ELSE excluded.war_type
+        END,
+        team_size = CASE
+            WHEN excluded.team_size > 0
+                AND (
+                    wars.team_size <= 0
+                    OR excluded.war_type = 'cwl'
+                    OR wars.war_type <> 'cwl'
+                ) THEN excluded.team_size
+            ELSE wars.team_size
+        END,
+        attacks_per_member = CASE
+            WHEN excluded.attacks_per_member > 0
+                AND (
+                    wars.attacks_per_member <= 0
+                    OR excluded.war_type = 'cwl'
+                    OR wars.war_type <> 'cwl'
+                ) THEN excluded.attacks_per_member
+            ELSE wars.attacks_per_member
+        END,
+        preparation_start_time = CASE
+            WHEN excluded.preparation_start_time > 0
+                AND (
+                    wars.preparation_start_time <= 0
+                    OR excluded.war_type = 'cwl'
+                    OR wars.war_type <> 'cwl'
+                ) THEN excluded.preparation_start_time
+            ELSE wars.preparation_start_time
+        END,
+        start_time = CASE
+            WHEN COALESCE(excluded.start_time, 0) > 0
+                AND (
+                    COALESCE(wars.start_time, 0) <= 0
+                    OR excluded.war_type = 'cwl'
+                    OR wars.war_type <> 'cwl'
+                ) THEN excluded.start_time
+            ELSE wars.start_time
+        END,
+        end_time = CASE
+            WHEN COALESCE(excluded.end_time, 0) > 0
+                AND (
+                    COALESCE(wars.end_time, 0) <= 0
+                    OR excluded.war_type = 'cwl'
+                    OR wars.war_type <> 'cwl'
+                ) THEN excluded.end_time
+            ELSE wars.end_time
+        END,
+        season_id = CASE
+            WHEN excluded.war_type = 'cwl' THEN COALESCE(excluded.season_id, wars.season_id)
+            ELSE wars.season_id
+        END,
+        round_number = CASE
+            WHEN excluded.war_type = 'cwl' THEN COALESCE(excluded.round_number, wars.round_number)
+            ELSE wars.round_number
+        END,
         is_complete = MAX(wars.is_complete, excluded.is_complete),
         last_observed_at = excluded.last_observed_at
     RETURNING war_id;
+`;
+
+const GET_WAR_TYPE_SQL = `
+    SELECT war_type
+    FROM wars
+    WHERE war_id = ?;
 `;
 
 const SAVE_CLANWAR_DETAILS_SQL = `
@@ -833,6 +896,22 @@ export class ClanwarRepo {
                 error,
                 `[ClanwarRepo] Failed to save general clanwar info (clan_tag = ${clanwar.clanTag}, war_uid = ${clanwar.warUID})`,
                 { clanTag: clanwar.clanTag, warUID: clanwar.warUID },
+            );
+        }
+    }
+
+    getWarType(warId: number): WarType | null {
+        try {
+            const row = this.connection
+                .prepare<[number], { war_type: WarType }>(GET_WAR_TYPE_SQL)
+                .get(warId);
+
+            return row?.war_type ?? null;
+        } catch (error: unknown) {
+            throw toDatabaseError(
+                error,
+                `[ClanwarRepo] Failed to load war type (war_id = ${String(warId)})`,
+                { warId },
             );
         }
     }

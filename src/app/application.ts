@@ -180,19 +180,19 @@ export async function createApplication(
 
         const services: SyncService[] = [
             new ClanInfoService(clansRepo, cocApiClient, transactions, recorder, logger),
-            new ClanwarService(clanwarRepo, cocApiClient, transactions, recorder, clock, logger),
-            new RaidService(
-                clansRepo,
-                raidRepo,
+            new ClanwarLeagueService(
+                clanwarRepo,
+                clanwarsLeagueRepo,
                 cocApiClient,
                 transactions,
                 recorder,
                 clock,
                 logger,
             ),
-            new ClanwarLeagueService(
-                clanwarRepo,
-                clanwarsLeagueRepo,
+            new ClanwarService(clanwarRepo, cocApiClient, transactions, recorder, clock, logger),
+            new RaidService(
+                clansRepo,
+                raidRepo,
                 cocApiClient,
                 transactions,
                 recorder,

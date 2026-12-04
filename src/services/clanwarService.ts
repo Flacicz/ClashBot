@@ -1,5 +1,10 @@
 import { isCocApiError } from '../api/errors.js';
-import type { ClashOfClansApi, Clanwar, CompleteClanwarData } from '../api/models.js';
+import {
+    WAR_TYPES,
+    type ClashOfClansApi,
+    type Clanwar,
+    type CompleteClanwarData,
+} from '../api/models.js';
 import { SystemClock, type Clock } from '../common/clock.js';
 import { AbortError, isAbortError } from '../common/errors.js';
 import type { ClanwarReference, ClanwarRepo } from '../database/repos/clanwarRepo.js';
@@ -210,6 +215,19 @@ export class ClanwarService implements SyncService {
                     members,
                     nowEpochSeconds,
                 );
+
+                if (this.clanwarRepo.getWarType(warReference.warId) === WAR_TYPES.cwl) {
+                    this.logger?.info(
+                        {
+                            service: serviceName,
+                            clanTag,
+                            warId: warReference.warId,
+                            warUID: clanwar.warUID,
+                        },
+                        'Persisted war has authoritative CWL metadata; skipping regular war events',
+                    );
+                    return createSyncSuccess(serviceName, clanTag);
+                }
 
                 const { events, skippedEvents } = generateEvents(
                     clanTag,

@@ -7,6 +7,7 @@ import {
     ClanType,
     ClanwarOutcome,
     ClanwarRepo,
+    ClanwarsLeagueRepo,
     Database,
     MigratorManager,
     TransactionManager,
@@ -975,5 +976,454 @@ describe('ClanwarRepo', () => {
         expect(rowCount(db, 'wars')).toBe(0);
         expect(rowCount(db, 'war_clans')).toBe(0);
         expect(rowCount(db, 'attacks')).toBe(0);
+    });
+
+    it('upgrades regular war metadata to authoritative CWL on conflict and excludes it from regular analytics', () => {
+        const { db, repo } = setup();
+        const leagueRepo = new ClanwarsLeagueRepo(db);
+        const seasonId = leagueRepo.saveCWLSeason({ clanTag: '#HOME', seasonId: '2026-12' });
+
+        // Existing completed regular wars framing the window
+        const olderRegular = repo.saveCompleteClanwarData(
+            makeWar({
+                warUID: 'reg-older',
+                state: 'warEnded',
+                warType: WarTypes.Regular,
+                preparationStartTime: 1_000,
+                startTime: 1_100,
+                endTime: 1_200,
+            }),
+            { home: makeHomeClan(), opponent: makeOpponentClan({ clanTag: '#OPP-OLD' }) },
+            [],
+            { home: [], opponent: [] },
+            1_250,
+        );
+        const newerRegular = repo.saveCompleteClanwarData(
+            makeWar({
+                warUID: 'reg-newer',
+                state: 'warEnded',
+                warType: WarTypes.Regular,
+                preparationStartTime: 5_000,
+                startTime: 5_100,
+                endTime: 5_200,
+            }),
+            { home: makeHomeClan(), opponent: makeOpponentClan({ clanTag: '#OPP-NEW' }) },
+            [],
+            { home: [], opponent: [] },
+            5_250,
+        );
+
+        // First discovered via regular /currentwar endpoint with missing start/end timestamps
+        const regularRef = repo.saveCompleteClanwarData(
+            makeWar({
+                warUID: '#HOME_#HOME_#OPP-CWL_20261202T100000',
+                state: 'inWar',
+                warType: WarTypes.Regular,
+                teamSize: 15,
+                attacksPerMember: 2,
+                preparationStartTime: 3_000,
+                startTime: 0,
+                endTime: 0,
+                seasonId: null,
+                roundNumber: null,
+            }),
+            { home: makeHomeClan(), opponent: makeOpponentClan({ clanTag: '#OPP-CWL' }) },
+            [],
+            { home: [], opponent: [] },
+            3_100,
+        );
+
+        expect(repo.getWarType(regularRef.warId)).toBe(WarTypes.Regular);
+        expect(repo.getWarType(999_999)).toBeNull();
+        expect(repo.getClanwarAttackStats(regularRef).maxAttacks).toBe(30);
+
+        // Rediscovered via authoritative CWL endpoint with newer timestamps and CWL metadata
+        const upgradedRef = repo.saveCompleteClanwarData(
+            makeWar({
+                warUID: '#HOME_#HOME_#OPP-CWL_20261202T100000',
+                state: 'warEnded',
+                warType: WarTypes.CWL,
+                teamSize: 30,
+                attacksPerMember: 1,
+                preparationStartTime: 6_000,
+                startTime: 6_100,
+                endTime: 6_200,
+                seasonId,
+                roundNumber: 2,
+            }),
+            {
+                home: makeHomeClan({ stars: 25 }),
+                opponent: makeOpponentClan({ clanTag: '#OPP-CWL', stars: 20 }),
+            },
+            [],
+            { home: [], opponent: [] },
+            6_250,
+        );
+
+        expect(upgradedRef).toEqual(regularRef);
+        expect(rowCount(db, 'wars')).toBe(3);
+
+        const row = db.connection
+            .prepare<
+                [number],
+                {
+                    state: string;
+                    war_type: string;
+                    team_size: number;
+                    attacks_per_member: number;
+                    preparation_start_time: number;
+                    start_time: number;
+                    end_time: number;
+                    season_id: number | null;
+                    round_number: number | null;
+                    is_complete: number;
+                    last_observed_at: number;
+                }
+            >(
+                `SELECT state, war_type, team_size, attacks_per_member,
+                        preparation_start_time, start_time, end_time,
+                        season_id, round_number, is_complete, last_observed_at
+                 FROM wars WHERE war_id = ?;`,
+            )
+            .get(regularRef.warId);
+
+        expect(row).toEqual({
+            state: 'warEnded',
+            war_type: WarTypes.CWL,
+            team_size: 30,
+            attacks_per_member: 1,
+            preparation_start_time: 6_000,
+            start_time: 6_100,
+            end_time: 6_200,
+            season_id: seasonId,
+            round_number: 2,
+            is_complete: 1,
+            last_observed_at: 6_250,
+        });
+
+        expect(repo.getWarType(regularRef.warId)).toBe(WarTypes.CWL);
+        expect(repo.getClanwarAttackStats(upgradedRef).maxAttacks).toBe(30);
+
+        // Regular war analytics and latest regular lookups must not be polluted by the upgraded CWL war
+        expect(repo.getPreviousClanwars(newerRegular, 5).map((r) => r.warId)).toEqual([
+            olderRegular.warId,
+        ]);
+        expect(repo.countSkippedIncompleteClanwars(newerRegular, 5)).toBe(0);
+        expect(repo.getLatestCompletedRegularWar('#HOME')?.warId).toBe(newerRegular.warId);
+        expect(repo.getLatestCompletedRegularWarReference('#HOME')?.reference.warId).toBe(
+            newerRegular.warId,
+        );
+
+        // CWL queries see the upgraded round with accurate season and round number
+        expect(leagueRepo.getRoundInfo(upgradedRef)).toEqual({
+            season: String(seasonId),
+            roundNumber: 2,
+        });
+        expect(leagueRepo.getSeasonProgressSummary('#HOME', seasonId)).toEqual({
+            seasonLabel: '2026-12',
+            completedRounds: 1,
+            victories: 1,
+            defeats: 0,
+            draws: 0,
+            totalStars: 25,
+        });
+    });
+
+    it('forbids downgrading CWL metadata to regular and preserves non-NULL season_id and round_number', () => {
+        const { db, repo } = setup();
+        const leagueRepo = new ClanwarsLeagueRepo(db);
+        const seasonId = leagueRepo.saveCWLSeason({ clanTag: '#HOME', seasonId: '2026-12' });
+
+        const warId = repo.saveClanwar(
+            makeWar({
+                warUID: 'war-cwl-protected',
+                state: 'inWar',
+                warType: WarTypes.CWL,
+                teamSize: 15,
+                attacksPerMember: 1,
+                preparationStartTime: 10_000,
+                startTime: 11_000,
+                endTime: 12_000,
+                seasonId,
+                roundNumber: 4,
+            }),
+            11_500,
+        );
+
+        // Non-authoritative regular rediscovery must NOT downgrade CWL metadata or overwrite non-zero values
+        const sameIdAfterRegular = repo.saveClanwar(
+            makeWar({
+                warUID: 'war-cwl-protected',
+                state: 'warEnded',
+                warType: WarTypes.Regular,
+                teamSize: 30,
+                attacksPerMember: 2,
+                preparationStartTime: 10_999,
+                startTime: 11_999,
+                endTime: 12_999,
+                seasonId: null,
+                roundNumber: null,
+            }),
+            12_100,
+        );
+        expect(sameIdAfterRegular).toBe(warId);
+
+        const afterRegular = db.connection
+            .prepare<
+                [number],
+                {
+                    state: string;
+                    war_type: string;
+                    team_size: number;
+                    attacks_per_member: number;
+                    preparation_start_time: number;
+                    start_time: number;
+                    end_time: number;
+                    season_id: number | null;
+                    round_number: number | null;
+                    is_complete: number;
+                }
+            >(
+                `SELECT state, war_type, team_size, attacks_per_member,
+                        preparation_start_time, start_time, end_time,
+                        season_id, round_number, is_complete
+                 FROM wars WHERE war_id = ?;`,
+            )
+            .get(warId);
+
+        expect(afterRegular).toEqual({
+            state: 'warEnded',
+            war_type: WarTypes.CWL,
+            team_size: 15,
+            attacks_per_member: 1,
+            preparation_start_time: 10_000,
+            start_time: 11_000,
+            end_time: 12_000,
+            season_id: seasonId,
+            round_number: 4,
+            is_complete: 1,
+        });
+
+        // Subsequent CWL save with NULL season/round and zeroed dimensions/times must NOT clobber populated metadata
+        const sameIdAfterPartialCwl = repo.saveClanwar(
+            makeWar({
+                warUID: 'war-cwl-protected',
+                state: 'inWar',
+                warType: WarTypes.CWL,
+                teamSize: 0,
+                attacksPerMember: 0,
+                preparationStartTime: 0,
+                startTime: 0,
+                endTime: 0,
+                seasonId: null,
+                roundNumber: null,
+            }),
+            12_200,
+        );
+        expect(sameIdAfterPartialCwl).toBe(warId);
+
+        const afterPartialCwl = db.connection
+            .prepare<
+                [number],
+                {
+                    state: string;
+                    war_type: string;
+                    team_size: number;
+                    attacks_per_member: number;
+                    preparation_start_time: number;
+                    start_time: number;
+                    end_time: number;
+                    season_id: number | null;
+                    round_number: number | null;
+                    is_complete: number;
+                }
+            >(
+                `SELECT state, war_type, team_size, attacks_per_member,
+                        preparation_start_time, start_time, end_time,
+                        season_id, round_number, is_complete
+                 FROM wars WHERE war_id = ?;`,
+            )
+            .get(warId);
+
+        expect(afterPartialCwl).toEqual(afterRegular);
+    });
+
+    it('corrects CWL round_number and refines previously zero or NULL war dimensions and timestamps', () => {
+        const { db, repo } = setup();
+        const leagueRepo = new ClanwarsLeagueRepo(db);
+        const season1 = leagueRepo.saveCWLSeason({ clanTag: '#HOME', seasonId: '2026-11' });
+        const season2 = leagueRepo.saveCWLSeason({ clanTag: '#HOME', seasonId: '2026-12' });
+
+        // Initial CWL row with zero dimensions/timestamps and wrong round_number
+        const warId = repo.saveClanwar(
+            makeWar({
+                warUID: 'war-refine-cwl',
+                state: 'preparation',
+                warType: WarTypes.CWL,
+                teamSize: 0,
+                attacksPerMember: 1,
+                preparationStartTime: 0,
+                startTime: 0,
+                endTime: 0,
+                seasonId: season1,
+                roundNumber: 1,
+            }),
+            1_000,
+        );
+        // Simulate legacy NULL start_time / end_time in DB
+        db.connection
+            .prepare('UPDATE wars SET start_time = NULL, end_time = NULL WHERE war_id = ?;')
+            .run(warId);
+
+        // Regular update fills previously 0/NULL dimensions & timestamps without downgrading CWL fields
+        repo.saveClanwar(
+            makeWar({
+                warUID: 'war-refine-cwl',
+                state: 'inWar',
+                warType: WarTypes.Regular,
+                teamSize: 15,
+                attacksPerMember: 2,
+                preparationStartTime: 20_000,
+                startTime: 21_000,
+                endTime: 22_000,
+                seasonId: null,
+                roundNumber: null,
+            }),
+            2_000,
+        );
+
+        const afterZeroFill = db.connection
+            .prepare<
+                [number],
+                {
+                    war_type: string;
+                    team_size: number;
+                    attacks_per_member: number;
+                    preparation_start_time: number;
+                    start_time: number;
+                    end_time: number;
+                    season_id: number | null;
+                    round_number: number | null;
+                }
+            >(
+                `SELECT war_type, team_size, attacks_per_member,
+                        preparation_start_time, start_time, end_time,
+                        season_id, round_number
+                 FROM wars WHERE war_id = ?;`,
+            )
+            .get(warId);
+
+        expect(afterZeroFill).toEqual({
+            war_type: WarTypes.CWL,
+            team_size: 15,
+            attacks_per_member: 1,
+            preparation_start_time: 20_000,
+            start_time: 21_000,
+            end_time: 22_000,
+            season_id: season1,
+            round_number: 1,
+        });
+
+        // Authoritative CWL update corrects round_number, season_id, team_size, and timestamps
+        repo.saveClanwar(
+            makeWar({
+                warUID: 'war-refine-cwl',
+                state: 'inWar',
+                warType: WarTypes.CWL,
+                teamSize: 30,
+                attacksPerMember: 1,
+                preparationStartTime: 20_500,
+                startTime: 21_500,
+                endTime: 22_500,
+                seasonId: season2,
+                roundNumber: 3,
+            }),
+            3_000,
+        );
+
+        const afterCorrection = db.connection
+            .prepare<
+                [number],
+                {
+                    war_type: string;
+                    team_size: number;
+                    attacks_per_member: number;
+                    preparation_start_time: number;
+                    start_time: number;
+                    end_time: number;
+                    season_id: number | null;
+                    round_number: number | null;
+                }
+            >(
+                `SELECT war_type, team_size, attacks_per_member,
+                        preparation_start_time, start_time, end_time,
+                        season_id, round_number
+                 FROM wars WHERE war_id = ?;`,
+            )
+            .get(warId);
+
+        expect(afterCorrection).toEqual({
+            war_type: WarTypes.CWL,
+            team_size: 30,
+            attacks_per_member: 1,
+            preparation_start_time: 20_500,
+            start_time: 21_500,
+            end_time: 22_500,
+            season_id: season2,
+            round_number: 3,
+        });
+
+        // Same-type regular war refinement fills zeroed fields and updates extended end_time
+        const regWarId = repo.saveClanwar(
+            makeWar({
+                warUID: 'war-refine-regular',
+                state: 'preparation',
+                warType: WarTypes.Regular,
+                teamSize: 0,
+                attacksPerMember: 1,
+                preparationStartTime: 0,
+                startTime: 0,
+                endTime: 0,
+            }),
+            1_000,
+        );
+        repo.saveClanwar(
+            makeWar({
+                warUID: 'war-refine-regular',
+                state: 'inWar',
+                warType: WarTypes.Regular,
+                teamSize: 20,
+                attacksPerMember: 2,
+                preparationStartTime: 30_000,
+                startTime: 31_000,
+                endTime: 32_000,
+            }),
+            2_000,
+        );
+        const regRow = db.connection
+            .prepare<
+                [number],
+                {
+                    war_type: string;
+                    team_size: number;
+                    attacks_per_member: number;
+                    preparation_start_time: number;
+                    start_time: number;
+                    end_time: number;
+                }
+            >(
+                `SELECT war_type, team_size, attacks_per_member,
+                        preparation_start_time, start_time, end_time
+                 FROM wars WHERE war_id = ?;`,
+            )
+            .get(regWarId);
+        expect(regRow).toEqual({
+            war_type: WarTypes.Regular,
+            team_size: 20,
+            attacks_per_member: 2,
+            preparation_start_time: 30_000,
+            start_time: 31_000,
+            end_time: 32_000,
+        });
     });
 });

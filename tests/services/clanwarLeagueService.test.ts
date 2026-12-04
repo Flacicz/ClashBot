@@ -38,7 +38,9 @@ import {
 import { NotificationService } from '../../src/notifications/index.js';
 import {
     ClanwarLeagueService,
+    ClanwarService,
     SECONDS_PER_HOUR,
+    type ClanwarApiClient,
     type ClanwarLeagueApiClient,
 } from '../../src/services/index.js';
 import { startLoopbackServer } from '../api/helpers/loopbackServer.js';
@@ -1495,5 +1497,258 @@ describe('ClanwarLeagueService', () => {
         expect(rows[0]?.message_text).toContain('по данным на 21:00 (UTC+3)');
         expect(rows[1]?.message_text).toContain('Ещё не атаковали (2): Bob (#P2), Bob (#P3)');
         expect(rows[1]?.message_text).toContain('по данным на 02:00 (UTC+3)');
+    });
+
+    it('upgrades a war previously stored by ClanwarService (regular -> cwl) without polluting regular analytics', async () => {
+        const {
+            db,
+            clock,
+            clansRepo,
+            clanwarRepo,
+            leagueRepo,
+            subscriptionRepo,
+            domainEventsRepo,
+            apiClient,
+            service,
+        } = setup(1_700_050_000);
+
+        clansRepo.insertMinimalClan(CLAN_TAG);
+        const txManager = new TransactionManager(db);
+        const recorder = new DomainEventRecorder(
+            new DomainEventPayloadSerializer(),
+            subscriptionRepo,
+            domainEventsRepo,
+        );
+
+        // Two legitimate completed regular wars before and after the overlapping war
+        const olderRegular = clanwarRepo.saveCompleteClanwarData(
+            {
+                warUID: 'regular-older',
+                clanTag: CLAN_TAG,
+                state: 'warEnded',
+                warType: WAR_TYPES.regular,
+                teamSize: 15,
+                attacksPerMember: 2,
+                preparationStartTime: 1_700_001_000,
+                startTime: 1_700_002_000,
+                endTime: 1_700_003_000,
+                seasonId: null,
+                roundNumber: null,
+            },
+            makeCwlWar({
+                opponentTag: '#REG-OLD',
+                warUID: 'regular-older',
+                state: 'warEnded',
+                preparationStartTime: 1_700_001_000,
+                startTime: 1_700_002_000,
+                endTime: 1_700_003_000,
+            }).clans,
+            [],
+            [[], []],
+            1_700_003_100,
+        );
+        const currentRegular = clanwarRepo.saveCompleteClanwarData(
+            {
+                warUID: 'regular-current',
+                clanTag: CLAN_TAG,
+                state: 'warEnded',
+                warType: WAR_TYPES.regular,
+                teamSize: 15,
+                attacksPerMember: 2,
+                preparationStartTime: 1_700_030_000,
+                startTime: 1_700_031_000,
+                endTime: 1_700_032_000,
+                seasonId: null,
+                roundNumber: null,
+            },
+            makeCwlWar({
+                opponentTag: '#REG-CUR',
+                warUID: 'regular-current',
+                state: 'warEnded',
+                preparationStartTime: 1_700_030_000,
+                startTime: 1_700_031_000,
+                endTime: 1_700_032_000,
+            }).clans,
+            [],
+            [[], []],
+            1_700_032_100,
+        );
+
+        const sharedWarUID = `${CLAN_TAG}_${CLAN_TAG}_#CWL-OPP_20261202T100000`;
+        const cwlRound = makeCwlWar({
+            opponentTag: '#CWL-OPP',
+            warUID: sharedWarUID,
+            state: 'warEnded',
+            roundNumber: 2,
+            preparationStartTime: 1_700_010_000,
+            startTime: 1_700_015_000,
+            endTime: 1_700_020_000,
+        });
+
+        // 1. Regular ClanwarService discovers the war first and stores it as regular
+        const regularApiClient: ClanwarApiClient = {
+            getCompleteClanwarData: () =>
+                Promise.resolve({
+                    clanwar: {
+                        ...cwlRound.clanwar,
+                        state: 'inWar',
+                        warType: WAR_TYPES.regular,
+                        teamSize: 15,
+                        attacksPerMember: 2,
+                        startTime: 0,
+                        endTime: 0,
+                        seasonId: null,
+                        roundNumber: null,
+                    },
+                    clans: cwlRound.clans,
+                    attacks: cwlRound.attacks,
+                    members: cwlRound.members,
+                }),
+        };
+        const regularService = new ClanwarService(
+            clanwarRepo,
+            regularApiClient,
+            txManager,
+            recorder,
+            clock,
+        );
+        const regularResult = await regularService.updateData(CLAN_TAG);
+        expect(regularResult.successFlag).toBe(true);
+
+        // 2. ClanwarLeagueService rediscovers the same war_uid and upgrades it to CWL
+        apiClient.leagueData = {
+            clanwarsLeagueSeason: { clanTag: CLAN_TAG, seasonId: '2026-12' },
+            clanwarsLeagueMembers: [],
+            warDetails: [
+                {
+                    ...cwlRound,
+                    clanwar: {
+                        ...cwlRound.clanwar,
+                        teamSize: 30,
+                        attacksPerMember: 1,
+                    },
+                },
+            ],
+        };
+        const cwlResult = await service.updateData(CLAN_TAG);
+        expect(cwlResult.successFlag).toBe(true);
+        expect(cwlResult.events).toHaveLength(1);
+        const endedEvent = cwlResult.events[0];
+        if (endedEvent?.type !== APPLICATION_EVENT_TYPES.cwlRoundEnded) {
+            throw new Error('Expected cwlRoundEnded event');
+        }
+
+        // Metadata was upgraded in-place on the same row
+        const upgradedRow = db.connection
+            .prepare<
+                [string],
+                {
+                    war_id: number;
+                    state: string;
+                    war_type: string;
+                    team_size: number;
+                    attacks_per_member: number;
+                    start_time: number;
+                    end_time: number;
+                    season_id: number | null;
+                    round_number: number | null;
+                    is_complete: number;
+                }
+            >(
+                `SELECT war_id, state, war_type, team_size, attacks_per_member,
+                        start_time, end_time, season_id, round_number, is_complete
+                 FROM wars WHERE war_uid = ?;`,
+            )
+            .get(sharedWarUID);
+        expect(upgradedRow).toEqual({
+            war_id: endedEvent.warReference.warId,
+            state: 'warEnded',
+            war_type: WAR_TYPES.cwl,
+            team_size: 30,
+            attacks_per_member: 1,
+            start_time: 1_700_015_000,
+            end_time: 1_700_020_000,
+            season_id: endedEvent.cwlSeasonId,
+            round_number: 2,
+            is_complete: 1,
+        });
+
+        expect(leagueRepo.getRoundInfo(endedEvent.warReference)).toEqual({
+            season: String(endedEvent.cwlSeasonId),
+            roundNumber: 2,
+        });
+        expect(leagueRepo.getSeasonProgressSummary(CLAN_TAG, endedEvent.cwlSeasonId)).toEqual({
+            seasonLabel: '2026-12',
+            completedRounds: 1,
+            victories: 1,
+            defeats: 0,
+            draws: 0,
+            totalStars: 3,
+        });
+
+        // Regular war history and analytics are completely clean
+        expect(clanwarRepo.getPreviousClanwars(currentRegular, 5).map((r) => r.warId)).toEqual([
+            olderRegular.warId,
+        ]);
+        expect(clanwarRepo.countSkippedIncompleteClanwars(currentRegular, 5)).toBe(0);
+        expect(clanwarRepo.getLatestCompletedRegularWar(CLAN_TAG)?.warId).toBe(
+            currentRegular.warId,
+        );
+        expect(clanwarRepo.getLatestCompletedRegularWarReference(CLAN_TAG)?.reference.warId).toBe(
+            currentRegular.warId,
+        );
+    });
+
+    it('corrects CWL round_number when a subsequent league sync provides the authoritative round index', async () => {
+        const { db, clansRepo, leagueRepo, apiClient, service } = setup(1_700_050_000);
+        clansRepo.insertMinimalClan(CLAN_TAG);
+
+        const baseRound = makeCwlWar({
+            opponentTag: '#CWL-OPP-FIX',
+            warUID: 'cwl-round-correction',
+            state: 'inWar',
+            roundNumber: 1,
+            preparationStartTime: 1_700_010_000,
+            startTime: 1_700_015_000,
+            endTime: 1_700_020_000,
+        });
+
+        apiClient.leagueData = {
+            clanwarsLeagueSeason: { clanTag: CLAN_TAG, seasonId: '2026-12' },
+            clanwarsLeagueMembers: [],
+            warDetails: [baseRound],
+        };
+        const firstSync = await service.updateData(CLAN_TAG);
+        expect(firstSync.successFlag).toBe(true);
+
+        // Next sync reports the corrected round_number = 4 and warEnded
+        apiClient.leagueData = {
+            clanwarsLeagueSeason: { clanTag: CLAN_TAG, seasonId: '2026-12' },
+            clanwarsLeagueMembers: [],
+            warDetails: [
+                {
+                    ...baseRound,
+                    roundNumber: 4,
+                    clanwar: {
+                        ...baseRound.clanwar,
+                        state: 'warEnded',
+                        roundNumber: 4,
+                    },
+                },
+            ],
+        };
+        const secondSync = await service.updateData(CLAN_TAG);
+        expect(secondSync.successFlag).toBe(true);
+
+        const endedEvent = secondSync.events[0];
+        if (endedEvent?.type !== APPLICATION_EVENT_TYPES.cwlRoundEnded) {
+            throw new Error('Expected cwlRoundEnded event');
+        }
+
+        expect(tableRowCount(db, 'wars')).toBe(1);
+        expect(leagueRepo.getRoundInfo(endedEvent.warReference)).toEqual({
+            season: String(endedEvent.cwlSeasonId),
+            roundNumber: 4,
+        });
     });
 });
