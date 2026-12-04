@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 usage() {
     cat <<'EOF'
@@ -38,6 +39,22 @@ DB_PATH="${DB_PATH:-./data/database.sqlite}"
 BACKUP_DIR="${BACKUP_DIR:-./backups}"
 RETENTION_COUNT="${RETENTION_COUNT:-14}"
 RCLONE_REMOTE="${RCLONE_REMOTE:-}"
+
+validate_path() {
+    local name="$1"
+    local value="$2"
+    if [[ -z "$value" ]]; then
+        echo "$name must not be empty" >&2
+        exit 1
+    fi
+    if [[ "$value" == *"'"* || "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+        echo "$name must not contain single quotes or newline characters" >&2
+        exit 1
+    fi
+}
+
+validate_path "DB_PATH" "$DB_PATH"
+validate_path "BACKUP_DIR" "$BACKUP_DIR"
 
 if ! [[ "$RETENTION_COUNT" =~ ^[1-9][0-9]*$ ]]; then
     echo "RETENTION_COUNT must be a positive integer, got: '$RETENTION_COUNT'" >&2
