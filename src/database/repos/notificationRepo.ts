@@ -4,6 +4,7 @@ import type { SqliteConnection } from '../database.js';
 
 export const DEFAULT_PENDING_NOTIFICATIONS_LIMIT = 100;
 export const DEFAULT_FAILED_NOTIFICATIONS_LIMIT = 50;
+export const DEFAULT_DELAYED_PENDING_THRESHOLD_SECONDS = 5 * 60;
 export const NOTIFICATION_EXPIRED_ERROR = 'notification expired';
 export const SYNC_OUTAGE_RECOVERED_ERROR = 'superseded by sync recovery';
 
@@ -77,6 +78,11 @@ export interface RequeueFailedResult {
     readonly skippedIds: readonly number[];
     readonly expandedSiblingCount: number;
     readonly items: readonly FailedNotificationRecord[];
+}
+
+export interface DestinationDeliveryHealth {
+    readonly failedCount: number;
+    readonly delayedPendingCount: number;
 }
 
 export interface NotificationRecoveryResult {
@@ -192,6 +198,11 @@ interface FailedSummaryRow {
 interface FailedEventTypeCountRow {
     readonly event_type: string;
     readonly count: number;
+}
+
+interface DestinationDeliveryHealthRow {
+    readonly failed_count: number;
+    readonly delayed_pending_count: number;
 }
 
 const REPO_NAME = 'NotificationRepo';
@@ -1955,6 +1966,69 @@ export class NotificationRepo {
                 return dryRun
                     ? conn.transaction(runAtomic).deferred()
                     : conn.transaction(runAtomic).immediate();
+            },
+        );
+    }
+
+    getDestinationDeliveryHealth(
+        chatId: number,
+        messageThreadId: number,
+        nowEpochSeconds?: number,
+        delayedPendingThresholdSeconds: number = DEFAULT_DELAYED_PENDING_THRESHOLD_SECONDS,
+    ): DestinationDeliveryHealth {
+        const effectiveNow = Math.trunc(nowEpochSeconds ?? Math.floor(Date.now() / 1000));
+        const threshold = Math.max(0, Math.trunc(delayedPendingThresholdSeconds));
+        const staleCreatedBeforeOrAt = effectiveNow - threshold;
+
+        return runRepoQuery(
+            REPO_NAME,
+            'load Telegram destination delivery health',
+            {
+                chatId,
+                messageThreadId,
+                nowEpochSeconds: effectiveNow,
+                delayedPendingThresholdSeconds: threshold,
+            },
+            () => {
+                const row = getConnection(this.source)
+                    .prepare<
+                        [number, number, number, number, number],
+                        DestinationDeliveryHealthRow
+                    >(
+                        `SELECT
+                             COALESCE(SUM(CASE
+                                 WHEN n.status = 'failed' THEN 1
+                                 ELSE 0
+                             END), 0) AS failed_count,
+                             COALESCE(SUM(CASE
+                                 WHEN n.status = 'pending'
+                                  AND (n.expires_at IS NULL OR n.expires_at > ?)
+                                  AND (
+                                      n.attempts > 0
+                                      OR (n.next_attempt_at IS NOT NULL AND n.next_attempt_at > ?)
+                                      OR (n.created_at IS NOT NULL AND n.created_at <= ?)
+                                  ) THEN 1
+                                 ELSE 0
+                             END), 0) AS delayed_pending_count
+                         FROM notifications n
+                         LEFT JOIN domain_event_destinations d ON d.id = n.domain_event_destination_id
+                         WHERE n.chat_id = ?
+                           AND n.message_thread_id = ?
+                           AND n.status IN ('failed', 'pending')
+                           AND (${SUBSCRIPTION_ACTIVE_EXPR}) = 1;`,
+                    )
+                    .get(
+                        effectiveNow,
+                        effectiveNow,
+                        staleCreatedBeforeOrAt,
+                        chatId,
+                        messageThreadId,
+                    );
+
+                return {
+                    failedCount: row?.failed_count ?? 0,
+                    delayedPendingCount: row?.delayed_pending_count ?? 0,
+                };
             },
         );
     }

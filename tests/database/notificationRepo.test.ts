@@ -1690,4 +1690,246 @@ describe('NotificationRepo', () => {
             'Rec 15 standalone',
         ]);
     });
+
+    it('computes destination delivery health isolating forum topics, active subscriptions, expired and fresh pending notifications', () => {
+        const { db, clansRepo, subscriptionRepo, domainEventsRepo, repo } = setup();
+        const now = 1_750_000_000;
+        const chatId = -7400;
+        const topicA = 101;
+        const topicB = 202;
+
+        clansRepo.insertMinimalClan('#CLAN1');
+        clansRepo.insertMinimalClan('#CLAN2');
+        subscriptionRepo.saveTelegramChat(chatId, topicA, 'Forum Topic A');
+        subscriptionRepo.saveTelegramChat(chatId, topicB, 'Forum Topic B');
+        subscriptionRepo.subscribeToChat(chatId, topicA, '#CLAN1', 'management');
+        subscriptionRepo.subscribeToChat(chatId, topicA, '#CLAN2', 'management');
+        subscriptionRepo.subscribeToChat(chatId, topicB, '#CLAN1', 'management');
+
+        const activeSubA = mustExist(
+            subscriptionRepo.getSubscriptionId(chatId, topicA, '#CLAN1'),
+            'activeSubA',
+        );
+        const unlinkedSubA = mustExist(
+            subscriptionRepo.getSubscriptionId(chatId, topicA, '#CLAN2'),
+            'unlinkedSubA',
+        );
+        const activeSubB = mustExist(
+            subscriptionRepo.getSubscriptionId(chatId, topicB, '#CLAN1'),
+            'activeSubB',
+        );
+
+        // Initially healthy in both topics
+        expect(repo.getDestinationDeliveryHealth(chatId, topicA, now)).toEqual({
+            failedCount: 0,
+            delayedPendingCount: 0,
+        });
+        expect(repo.getDestinationDeliveryHealth(chatId, topicB, now)).toEqual({
+            failedCount: 0,
+            delayedPendingCount: 0,
+        });
+
+        // 1) Fresh pending notification (created 10s ago, attempts = 0, next_attempt_at <= now) -> NOT delayed
+        const freshDest = createDestination(
+            domainEventsRepo,
+            'evt-fresh',
+            activeSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Fresh',
+            freshDest,
+            'war_ended',
+            'evt-fresh',
+            chatId,
+            topicA,
+        );
+        db.connection
+            .prepare(
+                `UPDATE notifications SET created_at = ?, next_attempt_at = ? WHERE event_id = 'evt-fresh';`,
+            )
+            .run(now - 10, now - 10);
+
+        // 2) Sent and cancelled notifications -> ignored
+        const sentDest = createDestination(
+            domainEventsRepo,
+            'evt-sent',
+            activeSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventIfAbsent('Sent', sentDest, 'war_ended', 'evt-sent', chatId, topicA);
+        db.connection
+            .prepare(
+                `UPDATE notifications SET status = 'sent', sent_at = ? WHERE event_id = 'evt-sent';`,
+            )
+            .run(now - 5);
+        const cancelledDest = createDestination(
+            domainEventsRepo,
+            'evt-cancelled',
+            activeSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventCancelledIfAbsent(
+            'Cancelled',
+            cancelledDest,
+            'war_ended',
+            'evt-cancelled',
+            chatId,
+            topicA,
+            'expired',
+        );
+
+        // 3) Expired pending notification (created long ago, but expires_at <= now) -> ignored
+        const expiredDest = createDestination(
+            domainEventsRepo,
+            'evt-expired',
+            activeSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Expired reminder',
+            expiredDest,
+            'war_reminder',
+            'evt-expired',
+            chatId,
+            topicA,
+            1,
+            1,
+            now - 1,
+        );
+        db.connection
+            .prepare(
+                `UPDATE notifications SET created_at = ?, next_attempt_at = ? WHERE event_id = 'evt-expired';`,
+            )
+            .run(now - 600, now - 600);
+
+        expect(repo.getDestinationDeliveryHealth(chatId, topicA, now)).toEqual({
+            failedCount: 0,
+            delayedPendingCount: 0,
+        });
+
+        // 4) Failed notification on active subscription in topicA -> counted in failedCount
+        const failedDest = createDestination(
+            domainEventsRepo,
+            'evt-failed',
+            activeSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Failed',
+            failedDest,
+            'war_ended',
+            'evt-failed',
+            chatId,
+            topicA,
+        );
+        db.connection
+            .prepare(
+                `UPDATE notifications SET status = 'failed', attempts = 4, last_error = '400 bad request' WHERE event_id = 'evt-failed';`,
+            )
+            .run();
+
+        // 5) Delayed pending via retry backoff (attempts > 0) -> counted in delayedPendingCount
+        const retryDest = createDestination(
+            domainEventsRepo,
+            'evt-retry',
+            activeSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Retried',
+            retryDest,
+            'war_ended',
+            'evt-retry',
+            chatId,
+            topicA,
+        );
+        db.connection
+            .prepare(
+                `UPDATE notifications SET created_at = ?, next_attempt_at = ?, attempts = 1 WHERE event_id = 'evt-retry';`,
+            )
+            .run(now - 5, now + 30);
+
+        // 6) Delayed pending via age >= 5 min (created_at <= now - 300, attempts = 0) -> counted in delayedPendingCount
+        const oldPendingDest = createDestination(
+            domainEventsRepo,
+            'evt-old-pending',
+            activeSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Old pending',
+            oldPendingDest,
+            'war_ended',
+            'evt-old-pending',
+            chatId,
+            topicA,
+        );
+        db.connection
+            .prepare(
+                `UPDATE notifications SET created_at = ?, next_attempt_at = ? WHERE event_id = 'evt-old-pending';`,
+            )
+            .run(now - 300, now - 300);
+
+        // 7) Failed notification for an unlinked subscription generation in topicA -> ignored
+        const unlinkedFailedDest = createDestination(
+            domainEventsRepo,
+            'evt-unlinked-failed',
+            unlinkedSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Unlinked failed',
+            unlinkedFailedDest,
+            'war_ended',
+            'evt-unlinked-failed',
+            chatId,
+            topicA,
+        );
+        db.connection
+            .prepare(
+                `UPDATE notifications SET status = 'failed', attempts = 4 WHERE event_id = 'evt-unlinked-failed';`,
+            )
+            .run();
+        subscriptionRepo.unsubscribeFromChat(chatId, topicA, '#CLAN2');
+
+        // 8) Failed notification in topicB -> isolated from topicA, counted only in topicB
+        const topicBFailedDest = createDestination(
+            domainEventsRepo,
+            'evt-topic-b-failed',
+            activeSubB,
+            chatId,
+            topicB,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Topic B failed',
+            topicBFailedDest,
+            'war_ended',
+            'evt-topic-b-failed',
+            chatId,
+            topicB,
+        );
+        db.connection
+            .prepare(
+                `UPDATE notifications SET status = 'failed', attempts = 2 WHERE event_id = 'evt-topic-b-failed';`,
+            )
+            .run();
+
+        expect(repo.getDestinationDeliveryHealth(chatId, topicA, now)).toEqual({
+            failedCount: 1,
+            delayedPendingCount: 2,
+        });
+        expect(repo.getDestinationDeliveryHealth(chatId, topicB, now)).toEqual({
+            failedCount: 1,
+            delayedPendingCount: 0,
+        });
+    });
 });

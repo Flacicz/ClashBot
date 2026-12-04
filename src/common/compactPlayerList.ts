@@ -218,6 +218,33 @@ export function formatShortDate(
 }
 
 /**
+ * Formats relative age in Russian (`менее минуты назад`, `12 мин назад`,
+ * `2 ч 15 мин назад`, `3 д 4 ч назад`) from Unix timestamps in seconds.
+ */
+export function formatRelativeAgeRu(updatedAtSeconds: number, nowEpochSeconds: number): string {
+    const ageSeconds = Math.max(0, Math.trunc(nowEpochSeconds) - Math.trunc(updatedAtSeconds));
+    const ageMinutes = Math.floor(ageSeconds / 60);
+
+    if (ageSeconds < 60) {
+        return 'менее минуты назад';
+    }
+    if (ageMinutes < 60) {
+        return `${String(ageMinutes)} мин назад`;
+    }
+    if (ageMinutes < 24 * 60) {
+        const hours = Math.floor(ageMinutes / 60);
+        const minutes = ageMinutes % 60;
+        return minutes > 0
+            ? `${String(hours)} ч ${String(minutes)} мин назад`
+            : `${String(hours)} ч назад`;
+    }
+
+    const days = Math.floor(ageMinutes / (24 * 60));
+    const hours = Math.floor((ageMinutes % (24 * 60)) / 60);
+    return hours > 0 ? `${String(days)} д ${String(hours)} ч назад` : `${String(days)} д назад`;
+}
+
+/**
  * Formats the data freshness footer shown at the bottom of interactive SQLite views.
  * Appends a staleness warning line when data is strictly older than 1 hour.
  */
@@ -230,28 +257,7 @@ export function formatFreshnessFooter(
     }
 
     const ageSeconds = Math.max(0, Math.trunc(nowEpochSeconds) - Math.trunc(updatedAtSeconds));
-    const ageMinutes = Math.floor(ageSeconds / 60);
-
-    let updatedLine: string;
-    if (ageSeconds < 60) {
-        updatedLine = '🔄 обновлено менее минуты назад';
-    } else if (ageMinutes < 60) {
-        updatedLine = `🔄 обновлено ${String(ageMinutes)} мин назад`;
-    } else if (ageMinutes < 24 * 60) {
-        const hours = Math.floor(ageMinutes / 60);
-        const minutes = ageMinutes % 60;
-        updatedLine =
-            minutes > 0
-                ? `🔄 обновлено ${String(hours)} ч ${String(minutes)} мин назад`
-                : `🔄 обновлено ${String(hours)} ч назад`;
-    } else {
-        const days = Math.floor(ageMinutes / (24 * 60));
-        const hours = Math.floor((ageMinutes % (24 * 60)) / 60);
-        updatedLine =
-            hours > 0
-                ? `🔄 обновлено ${String(days)} д ${String(hours)} ч назад`
-                : `🔄 обновлено ${String(days)} д назад`;
-    }
+    const updatedLine = `🔄 обновлено ${formatRelativeAgeRu(updatedAtSeconds, nowEpochSeconds)}`;
 
     if (ageSeconds > STALE_DATA_THRESHOLD_SECONDS) {
         return `${updatedLine}\n${STALE_DATA_WARNING_TEXT}`;

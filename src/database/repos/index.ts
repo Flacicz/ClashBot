@@ -59,12 +59,14 @@ export {
     type PendingDomainEventDestination,
 } from './domainEventsRepo.js';
 export {
+    DEFAULT_DELAYED_PENDING_THRESHOLD_SECONDS,
     DEFAULT_FAILED_NOTIFICATIONS_LIMIT,
     DEFAULT_PENDING_NOTIFICATIONS_LIMIT,
     NOTIFICATION_EXPIRED_ERROR,
     NotificationRepo,
     SYNC_OUTAGE_RECOVERED_ERROR,
     type ClaimReleaseOutcome,
+    type DestinationDeliveryHealth,
     type FailedNotificationRecord,
     type FailedNotificationSkipReason,
     type FailedNotificationsByEventType,

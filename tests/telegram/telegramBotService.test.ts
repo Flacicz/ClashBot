@@ -2602,6 +2602,213 @@ describe('TelegramBotService', () => {
             expect(clansRepo.getTrackedClans()).toContain('#2PP0Q');
         });
 
+        it('shows data freshness to all users and delivery health only when system category is enabled, isolated by forum topic', async () => {
+            const nowSec = 1_750_000_000;
+            const clock = new FakeClock(nowSec * 1000);
+            const {
+                service,
+                transport,
+                db,
+                clansRepo,
+                subscriptionRepo,
+                domainEventsRepo,
+                notificationRepo,
+            } = createHarness({ clock });
+
+            const chatId = -7400;
+            const topicA = 101;
+            const topicB = 202;
+            const adminId = 7401;
+            transport.chatMembers.set(memberKey(chatId, adminId), 'administrator');
+
+            // 1) Clan with fresh snapshot (12 min ago) subscribed with players preset (system = false)
+            const freshClan = makeCompleteClanData({ tag: '#2PP0P', name: 'Fresh Clan' });
+            clansRepo.saveClan(freshClan.clan);
+            clansRepo.saveClanSnapshot(freshClan.clanSnapshot);
+            db.connection
+                .prepare(`UPDATE clan_snapshots SET created_at = ? WHERE clan_tag = '#2PP0P';`)
+                .run(nowSec - 12 * 60);
+
+            // 2) Clan with stale snapshot (2h 10m ago) subscribed with management preset (system = true)
+            const staleClan = makeCompleteClanData({ tag: '#2PP0Y', name: 'Stale Clan' });
+            clansRepo.saveClan(staleClan.clan);
+            clansRepo.saveClanSnapshot(staleClan.clanSnapshot);
+            db.connection
+                .prepare(`UPDATE clan_snapshots SET created_at = ? WHERE clan_tag = '#2PP0Y';`)
+                .run(nowSec - (2 * 3600 + 10 * 60));
+
+            // 3) Clan without any snapshot yet
+            clansRepo.insertMinimalClan('#2PP0G');
+
+            subscriptionRepo.saveTelegramChat(chatId, topicA, 'Forum Topic A');
+            subscriptionRepo.saveTelegramChat(chatId, topicB, 'Forum Topic B');
+            subscriptionRepo.subscribeToChat(chatId, topicA, '#2PP0P', 'players');
+            subscriptionRepo.subscribeToChat(chatId, topicA, '#2PP0Y', 'management');
+            subscriptionRepo.subscribeToChat(chatId, topicA, '#2PP0G', 'players');
+            subscriptionRepo.subscribeToChat(chatId, topicB, '#2PP0Y', 'management');
+
+            const topicBSubId = subscriptionRepo.getSubscriptionId(chatId, topicB, '#2PP0Y');
+            const topicASubId = subscriptionRepo.getSubscriptionId(chatId, topicA, '#2PP0Y');
+            expect(topicASubId).not.toBeNull();
+            expect(topicBSubId).not.toBeNull();
+            if (topicASubId === null || topicBSubId === null) {
+                throw new Error('Expected subscription IDs');
+            }
+
+            // Seed failed + delayed pending notifications in Topic A only
+            domainEventsRepo.appendEvent(
+                {
+                    eventType: 'war_ended',
+                    eventId: 'evt-fail-a',
+                    payload: '{}',
+                    payloadVersion: 1,
+                    clanTag: '#2PP0Y',
+                },
+                [
+                    {
+                        chatId,
+                        messageThreadId: topicA,
+                        category: 'summaries',
+                        subscriptionId: topicASubId,
+                    },
+                ],
+            );
+            domainEventsRepo.appendEvent(
+                {
+                    eventType: 'war_ended',
+                    eventId: 'evt-delay-a',
+                    payload: '{}',
+                    payloadVersion: 1,
+                    clanTag: '#2PP0Y',
+                },
+                [
+                    {
+                        chatId,
+                        messageThreadId: topicA,
+                        category: 'summaries',
+                        subscriptionId: topicASubId,
+                    },
+                ],
+            );
+            const dests = domainEventsRepo.getPendingDestinations(10);
+            const failDest = dests.find((d) => d.eventId === 'evt-fail-a');
+            const delayDest = dests.find((d) => d.eventId === 'evt-delay-a');
+            if (failDest === undefined || delayDest === undefined) {
+                throw new Error('Expected destinations');
+            }
+
+            notificationRepo.enqueueDomainEventIfAbsent(
+                'Failed msg',
+                failDest.destinationId,
+                'war_ended',
+                'evt-fail-a',
+                chatId,
+                topicA,
+            );
+            db.connection
+                .prepare(
+                    `UPDATE notifications SET status = 'failed', attempts = 4 WHERE event_id = 'evt-fail-a';`,
+                )
+                .run();
+
+            notificationRepo.enqueueDomainEventIfAbsent(
+                'Delayed msg',
+                delayDest.destinationId,
+                'war_ended',
+                'evt-delay-a',
+                chatId,
+                topicA,
+            );
+            db.connection
+                .prepare(
+                    `UPDATE notifications SET created_at = ?, next_attempt_at = ?, attempts = 1 WHERE event_id = 'evt-delay-a';`,
+                )
+                .run(nowSec - 60, nowSec + 120);
+
+            // Card A in Topic A (players preset, system = false): shows freshness, hides delivery errors
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    queryId: 'q-card-players',
+                    data: 'clans:card:#2PP0P',
+                    chatId,
+                    chatType: 'supergroup',
+                    userId: adminId,
+                    messageThreadId: topicA,
+                }),
+            );
+            const playersCardText = String(transport.editedMessages().at(-1)?.text);
+            expect(playersCardText).toContain('Обновлено: 12 мин назад');
+            expect(playersCardText).not.toContain('данные могли устареть');
+            expect(playersCardText).not.toContain('Доставка:');
+
+            // Card C in Topic A (no snapshot, system = false): shows "Обновлено: нет данных", hides delivery
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    queryId: 'q-card-nosnap',
+                    data: 'clans:card:#2PP0G',
+                    chatId,
+                    chatType: 'supergroup',
+                    userId: adminId,
+                    messageThreadId: topicA,
+                }),
+            );
+            const noSnapCardText = String(transport.editedMessages().at(-1)?.text);
+            expect(noSnapCardText).toContain('Обновлено: нет данных');
+            expect(noSnapCardText).not.toContain('Доставка:');
+
+            // Card B in Topic A (management preset, system = true): shows stale warning + delivery issues
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    queryId: 'q-card-mgmt-a',
+                    data: 'clans:card:#2PP0Y',
+                    chatId,
+                    chatType: 'supergroup',
+                    userId: adminId,
+                    messageThreadId: topicA,
+                }),
+            );
+            const mgmtCardAText = String(transport.editedMessages().at(-1)?.text);
+            expect(mgmtCardAText).toContain('Обновлено: 2 ч 10 мин назад');
+            expect(mgmtCardAText).toContain(
+                '⚠️ данные могли устареть — возможен сбой синхронизации',
+            );
+            expect(mgmtCardAText).toContain(
+                'Доставка: ⚠️ ошибок доставки: 1, в очереди с задержкой: 1',
+            );
+
+            // Card B in Topic B (management preset, system = true, no issues in Topic B): isolated -> "без ошибок"
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    queryId: 'q-card-mgmt-b',
+                    data: 'clans:card:#2PP0Y',
+                    chatId,
+                    chatType: 'supergroup',
+                    userId: adminId,
+                    messageThreadId: topicB,
+                }),
+            );
+            const mgmtCardBText = String(transport.editedMessages().at(-1)?.text);
+            expect(mgmtCardBText).toContain('Обновлено: 2 ч 10 мин назад');
+            expect(mgmtCardBText).toContain('Доставка: ✅ без ошибок');
+
+            // Cancelling unlink from Card B in Topic A restores card with freshness and delivery health
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    queryId: 'q-card-unlink-cancel',
+                    data: 'clans:unlink_cancel:#2PP0Y:c:1',
+                    chatId,
+                    chatType: 'supergroup',
+                    userId: adminId,
+                    messageThreadId: topicA,
+                }),
+            );
+            const restoredCardText = String(transport.editedMessages().at(-1)?.text);
+            expect(restoredCardText).toContain('Обновлено: 2 ч 10 мин назад');
+            expect(restoredCardText).toContain(
+                'Доставка: ⚠️ ошибок доставки: 1, в очереди с задержкой: 1',
+            );
+        });
+
         it('handles clans:unlink list, confirmation/cancel, clan removal, repeat click, non-admin and API/DB errors', async () => {
             const {
                 service,

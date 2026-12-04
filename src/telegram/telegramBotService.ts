@@ -521,6 +521,7 @@ export class TelegramBotService {
     private readonly raidRepo?: RaidRepo;
     private readonly subscriptionRepo: SubscriptionRepo;
     private readonly domainEventsRepo: DomainEventsRepo;
+    private readonly notificationRepo?: NotificationRepo;
     private readonly transactionManager: TransactionManager;
     private readonly destinationLifecycle?: TelegramDestinationLifecycle;
     private readonly cocApiClient?: ClanLookupApiClient;
@@ -553,6 +554,9 @@ export class TelegramBotService {
         }
         this.subscriptionRepo = deps.subscriptionRepo;
         this.domainEventsRepo = deps.domainEventsRepo;
+        if (deps.notificationRepo !== undefined) {
+            this.notificationRepo = deps.notificationRepo;
+        }
         this.transactionManager = deps.transactionManager;
         if (deps.destinationLifecycle !== undefined) {
             this.destinationLifecycle = deps.destinationLifecycle;
@@ -2855,6 +2859,29 @@ export class TelegramBotService {
         );
     }
 
+    private loadClanCardText(
+        summary: ClanSubscriptionSummary,
+        chatId: number,
+        messageThreadId: number,
+    ): string {
+        const nowEpochSeconds = this.clock.nowEpochSeconds();
+        const latestSnapshotCreatedAt = this.clansRepo.getLatestSnapshotCreatedAt(summary.clanTag);
+        const deliveryHealth =
+            summary.categories.system && this.notificationRepo !== undefined
+                ? this.notificationRepo.getDestinationDeliveryHealth(
+                      chatId,
+                      messageThreadId,
+                      nowEpochSeconds,
+                  )
+                : null;
+
+        return formatClanCardText(summary, {
+            latestSnapshotCreatedAt,
+            nowEpochSeconds,
+            deliveryHealth,
+        });
+    }
+
     private async handleClanCardCallback(
         api: Context['api'],
         context: CallbackContext,
@@ -2876,12 +2903,16 @@ export class TelegramBotService {
         }
 
         let summary: ClanSubscriptionSummary | null;
+        let cardText: string | null = null;
         try {
             summary = this.subscriptionRepo.getSubscriptionSummary(
                 context.chatId,
                 context.messageThreadId,
                 clanTag,
             );
+            if (summary !== null) {
+                cardText = this.loadClanCardText(summary, context.chatId, context.messageThreadId);
+            }
         } catch (error: unknown) {
             if (isTransientSqliteError(error)) {
                 throw error;
@@ -2905,7 +2936,7 @@ export class TelegramBotService {
             throw error;
         }
 
-        if (summary === null) {
+        if (summary === null || cardText === null) {
             await this.safeAnswerCallbackQuery(
                 api,
                 context.queryId,
@@ -2928,7 +2959,7 @@ export class TelegramBotService {
             api,
             context.chatId,
             context.messageId,
-            formatClanCardText(summary),
+            cardText,
             makeClanCardKeyboard(summary.clanTag, page),
         );
     }
@@ -3184,12 +3215,20 @@ export class TelegramBotService {
             }
 
             let summary: ClanSubscriptionSummary | null;
+            let cardText: string | null = null;
             try {
                 summary = this.subscriptionRepo.getSubscriptionSummary(
                     context.chatId,
                     context.messageThreadId,
                     callbackData.clanTag,
                 );
+                if (summary !== null) {
+                    cardText = this.loadClanCardText(
+                        summary,
+                        context.chatId,
+                        context.messageThreadId,
+                    );
+                }
             } catch (error: unknown) {
                 if (isTransientSqliteError(error)) {
                     throw error;
@@ -3215,7 +3254,7 @@ export class TelegramBotService {
                 throw error;
             }
 
-            if (summary !== null) {
+            if (summary !== null && cardText !== null) {
                 await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
                 if (this.activeSignal?.aborted) {
                     return;
@@ -3224,7 +3263,7 @@ export class TelegramBotService {
                     api,
                     context.chatId,
                     context.messageId,
-                    formatClanCardText(summary),
+                    cardText,
                     makeClanCardKeyboard(summary.clanTag, callbackData.page),
                 );
                 return;
