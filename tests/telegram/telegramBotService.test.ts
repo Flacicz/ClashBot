@@ -1,6 +1,6 @@
 import path from 'node:path';
 
-import type { Context } from 'grammy';
+import { type Context, HttpError } from 'grammy';
 import type { ApiResponse, ChatMember, Update, UserFromGetMe } from 'grammy/types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -35,7 +35,10 @@ import {
     TELEGRAM_BOT_COMMANDS,
     TELEGRAM_BOT_DESCRIPTION,
     TELEGRAM_BOT_SHORT_DESCRIPTION,
+    TEMPORARY_CALLBACK_ERROR_TEXT,
+    TEMPORARY_UPDATE_ERROR_TEXT,
     TelegramBotService,
+    type UpdateRetryOptions,
 } from '../../src/telegram/index.js';
 import { type LoopbackServer, startLoopbackServer } from '../api/helpers/loopbackServer.js';
 
@@ -82,6 +85,14 @@ interface FakeTelegramTransport {
         signal?: GrammyAbortSignal,
     ) => Promise<ApiResponse<unknown>>;
     editMessageTextResponder?: (
+        payload: Record<string, unknown>,
+        signal?: GrammyAbortSignal,
+    ) => Promise<ApiResponse<unknown>>;
+    sendMessageResponder?: (
+        payload: Record<string, unknown>,
+        signal?: GrammyAbortSignal,
+    ) => Promise<ApiResponse<unknown>>;
+    answerCallbackQueryResponder?: (
         payload: Record<string, unknown>,
         signal?: GrammyAbortSignal,
     ) => Promise<ApiResponse<unknown>>;
@@ -205,6 +216,12 @@ function createFakeTelegramTransport(db: Database): FakeTelegramTransport {
                 }
 
                 if (method === 'answerCallbackQuery') {
+                    if (transport.answerCallbackQueryResponder !== undefined) {
+                        return (await transport.answerCallbackQueryResponder(
+                            payloadRecord,
+                            signal,
+                        )) as ApiResponse<never>;
+                    }
                     if (transport.failAnswerCallbackQuery) {
                         return {
                             ok: false,
@@ -216,6 +233,12 @@ function createFakeTelegramTransport(db: Database): FakeTelegramTransport {
                 }
 
                 if (method === 'sendMessage') {
+                    if (transport.sendMessageResponder !== undefined) {
+                        return (await transport.sendMessageResponder(
+                            payloadRecord,
+                            signal,
+                        )) as ApiResponse<never>;
+                    }
                     if (transport.failSendMessage) {
                         return {
                             ok: false,
@@ -551,6 +574,7 @@ describe('TelegramBotService', () => {
         readonly maxTrackedClans?: number;
         readonly commandRateLimiter?: CommandRateLimiter;
         readonly logger?: Logger;
+        readonly updateRetry?: UpdateRetryOptions;
     }): TestHarness {
         const db = new Database(':memory:');
         openDatabases.push(db);
@@ -593,6 +617,7 @@ describe('TelegramBotService', () => {
             ...(options?.stopConfirmationTimeoutMs !== undefined
                 ? { stopConfirmationTimeoutMs: options.stopConfirmationTimeoutMs }
                 : {}),
+            ...(options?.updateRetry !== undefined ? { updateRetry: options.updateRetry } : {}),
             ...(options?.skipBotInfo ? {} : { botConfig: { botInfo: TEST_BOT_INFO } }),
         });
 
@@ -1534,6 +1559,7 @@ describe('TelegramBotService', () => {
 
             const { service, db, clansRepo, transactionManager, transport } = createHarness({
                 clanManager: { notify },
+                updateRetry: { baseDelayMs: 0 },
             });
             notify.mockImplementation(() => {
                 observedInTransaction.push(db.connection.inTransaction);
@@ -1562,10 +1588,10 @@ describe('TelegramBotService', () => {
             );
             expect(notify).not.toHaveBeenCalled();
 
-            // Failed DB transaction must not wake ClanManager
+            // Exhausted failed DB transaction must not wake ClanManager
             const txSpy = vi
                 .spyOn(transactionManager, 'retryInTransaction')
-                .mockImplementationOnce(() => {
+                .mockImplementation(() => {
                     throw new DatabaseError('sqlite busy', { sqliteCode: 'SQLITE_BUSY' });
                 });
             await service.bot.handleUpdate(
@@ -5343,6 +5369,644 @@ describe('TelegramBotService', () => {
             expect(() => createHarness({ maxClansPerDestination: 0 })).toThrow(ValidationError);
             expect(() => createHarness({ maxTrackedClans: 0 })).toThrow(ValidationError);
             expect(() => createHarness({ maxTrackedClans: -1 })).toThrow(ValidationError);
+        });
+    });
+
+    describe('bounded update retry for transient errors (#56)', () => {
+        function createRecordingClock(initialMs = 1_700_000_000_000): {
+            readonly clock: Clock;
+            readonly sleepCalls: number[];
+        } {
+            let currentMs = initialMs;
+            const sleepCalls: number[] = [];
+            const clock: Clock = {
+                now: () => new Date(currentMs),
+                nowMs: () => currentMs,
+                nowEpochSeconds: () => Math.floor(currentMs / 1000),
+                sleep: (ms: number, signal?: AbortSignal) => {
+                    if (signal?.aborted) {
+                        const err = new Error('Operation was aborted');
+                        err.name = 'AbortError';
+                        return Promise.reject(err);
+                    }
+                    sleepCalls.push(ms);
+                    currentMs += Math.max(0, ms);
+                    return Promise.resolve();
+                },
+            };
+            return { clock, sleepCalls };
+        }
+
+        it('retries /link on transient SQLITE_BUSY and SQLITE_LOCKED with exponential backoff + jitter, preserves rate limit and CoC lookup memoization, and succeeds on 3rd attempt', async () => {
+            const { clock, sleepCalls } = createRecordingClock();
+            const notify = vi.fn();
+            const getCompleteClanData = vi
+                .fn()
+                .mockResolvedValue(
+                    makeCompleteClanData({ tag: '#2PPLQ', name: 'Busy Recovery Clan' }),
+                );
+
+            const { service, transactionManager, subscriptionRepo, transport } = createHarness({
+                clock,
+                clanManager: { notify },
+                cocApiClient: { getCompleteClanData },
+                updateRetry: {
+                    maxAttempts: 3,
+                    baseDelayMs: 200,
+                    maxDelayMs: 5_000,
+                    jitterRatio: 0.25,
+                    random: () => 0.5,
+                },
+            });
+
+            const originalRetryInTx =
+                transactionManager.retryInTransaction.bind(transactionManager);
+            let txAttempt = 0;
+            const txSpy = vi
+                .spyOn(transactionManager, 'retryInTransaction')
+                .mockImplementation((operation) => {
+                    txAttempt += 1;
+                    if (txAttempt === 1) {
+                        throw new DatabaseError('database is busy', { sqliteCode: 'SQLITE_BUSY' });
+                    }
+                    if (txAttempt === 2) {
+                        throw new DatabaseError('database table is locked', {
+                            sqliteCode: 'SQLITE_LOCKED',
+                        });
+                    }
+                    return originalRetryInTx(operation);
+                });
+
+            await service.handleUpdate(
+                makeMessageUpdate({
+                    updateId: 5601,
+                    chatId: 9001,
+                    chatType: 'private',
+                    userId: 9001,
+                    text: '/link #2PPLQ',
+                }),
+            );
+            txSpy.mockRestore();
+
+            expect(txAttempt).toBe(3);
+            // Attempt 1 -> 200 + round(200 * 0.25 * 0.5) = 225ms
+            // Attempt 2 -> 400 + round(400 * 0.25 * 0.5) = 450ms
+            expect(sleepCalls).toEqual([225, 450]);
+            expect(subscriptionRepo.hasSubscription(9001, 0, '#2PPLQ')).toBe(true);
+            expect(getCompleteClanData).toHaveBeenCalledTimes(1);
+            expect(notify).toHaveBeenCalledTimes(1);
+            expect(transport.sentMessages()).toHaveLength(1);
+            expect(String(transport.sentMessages()[0]?.text)).toContain(
+                'Подключён клан <b>Busy Recovery Clan</b>',
+            );
+
+            // Rate limiter was consumed only once across all 3 attempts (user still has 4 slots left)
+            for (const tag of ['#2PP1', '#2PP2', '#2PP3', '#2PP4']) {
+                await service.handleUpdate(
+                    makeMessageUpdate({
+                        chatId: 9001,
+                        chatType: 'private',
+                        userId: 9001,
+                        text: `/unlink ${tag}`,
+                    }),
+                );
+            }
+            expect(
+                transport
+                    .sentMessages()
+                    .some((msg) => String(msg.text) === COMMAND_RATE_LIMIT_EXCEEDED_TEXT),
+            ).toBe(false);
+        });
+
+        it('retries /unlink on transient SQLITE_BUSY and transient Telegram 503/HttpError without losing the original unlink confirmation', async () => {
+            const { clock, sleepCalls } = createRecordingClock();
+            const { service, clansRepo, subscriptionRepo, transactionManager, transport } =
+                createHarness({
+                    clock,
+                    updateRetry: {
+                        maxAttempts: 3,
+                        baseDelayMs: 100,
+                        maxDelayMs: 1_000,
+                        jitterRatio: 0,
+                    },
+                });
+
+            clansRepo.insertMinimalClan('#2PPLQ');
+            subscriptionRepo.saveTelegramChat(9002, 0, 'Private Chat');
+            subscriptionRepo.subscribeToChat(9002, 0, '#2PPLQ', 'management');
+
+            // Case 1: transient SQLITE_BUSY on /unlink attempt 1, then sendMessage fails with HttpError on attempt 2,
+            // and succeeds on attempt 3 with the original "отвязан от клана" message (not "не привязан").
+            const originalRetryInTx =
+                transactionManager.retryInTransaction.bind(transactionManager);
+            let txCalls = 0;
+            const txSpy = vi
+                .spyOn(transactionManager, 'retryInTransaction')
+                .mockImplementation((operation) => {
+                    txCalls += 1;
+                    if (txCalls === 1) {
+                        throw new DatabaseError('busy snapshot', {
+                            sqliteCode: 'SQLITE_BUSY_SNAPSHOT',
+                        });
+                    }
+                    return originalRetryInTx(operation);
+                });
+
+            let sendCalls = 0;
+            transport.sendMessageResponder = (payload) => {
+                sendCalls += 1;
+                if (sendCalls === 1) {
+                    return Promise.reject(new HttpError('Network reset', new Error('ECONNRESET')));
+                }
+                return Promise.resolve({
+                    ok: true,
+                    result: {
+                        message_id: 2000 + sendCalls,
+                        date: 1_700_000_000,
+                        chat: { id: Number(payload.chat_id), type: 'private' },
+                        text: String(payload.text),
+                    },
+                });
+            };
+
+            await service.handleUpdate(
+                makeMessageUpdate({
+                    updateId: 5602,
+                    chatId: 9002,
+                    chatType: 'private',
+                    userId: 9002,
+                    text: '/unlink #2PPLQ',
+                }),
+            );
+            txSpy.mockRestore();
+
+            expect(txCalls).toBe(2);
+            expect(sendCalls).toBe(2);
+            expect(sleepCalls).toEqual([100, 200]);
+            expect(subscriptionRepo.hasSubscription(9002, 0, '#2PPLQ')).toBe(false);
+            expect(String(transport.sentMessages().at(-1)?.text)).toContain(
+                'Готово! Личный чат отвязан от клана #2PPLQ.',
+            );
+        });
+
+        it('respects Telegram 429 retry_after and retries 5xx on /link without duplicating DB commit or ClanManager.notify', async () => {
+            const { clock, sleepCalls } = createRecordingClock();
+            const notify = vi.fn();
+            const { service, subscriptionRepo, transport } = createHarness({
+                clock,
+                clanManager: { notify },
+                updateRetry: {
+                    maxAttempts: 3,
+                    baseDelayMs: 250,
+                    maxDelayMs: 5_000,
+                    jitterRatio: 0,
+                },
+            });
+
+            transport.chatMembers.set(memberKey(-9003, 77), 'administrator');
+
+            let getChatMemberCalls = 0;
+            transport.getChatMemberResponder = () => {
+                getChatMemberCalls += 1;
+                if (getChatMemberCalls === 1) {
+                    return Promise.resolve({
+                        ok: false,
+                        error_code: 429,
+                        description: 'Too Many Requests: retry after 2',
+                        parameters: { retry_after: 2 },
+                    });
+                }
+                return Promise.resolve({
+                    ok: true,
+                    result: {
+                        status: 'administrator',
+                        user: { id: 77, is_bot: false, first_name: 'Admin' },
+                    },
+                });
+            };
+
+            let sendCalls = 0;
+            transport.sendMessageResponder = (payload) => {
+                sendCalls += 1;
+                if (sendCalls === 1) {
+                    return Promise.resolve({
+                        ok: false,
+                        error_code: 503,
+                        description: 'Service Unavailable',
+                    });
+                }
+                return Promise.resolve({
+                    ok: true,
+                    result: {
+                        message_id: 2100 + sendCalls,
+                        date: 1_700_000_000,
+                        chat: { id: Number(payload.chat_id), type: 'supergroup' },
+                        text: String(payload.text),
+                    },
+                });
+            };
+
+            await service.handleUpdate(
+                makeMessageUpdate({
+                    updateId: 5603,
+                    chatId: -9003,
+                    chatType: 'supergroup',
+                    title: 'Retry Squad',
+                    userId: 77,
+                    text: '/link #2PPLQ',
+                }),
+            );
+
+            // Attempt 1 failed on 429 retry_after=2 -> max(250, 2000) = 2000ms
+            // Attempt 2 committed DB, failed on sendMessage 503 -> backoff 500ms
+            // Attempt 3 re-sent committed confirmation without re-calling getChatMember or notify()
+            expect(sleepCalls).toEqual([2_000, 500]);
+            expect(getChatMemberCalls).toBe(2);
+            expect(sendCalls).toBe(2);
+            expect(notify).toHaveBeenCalledTimes(1);
+            expect(subscriptionRepo.hasSubscription(-9003, 0, '#2PPLQ')).toBe(true);
+            expect(String(transport.sentMessages().at(-1)?.text)).toContain(
+                'Подключён клан #2PPLQ.',
+            );
+        });
+
+        it('does not double-toggle settings:mirror when editMessageText fails transiently after DB commit', async () => {
+            const { clock, sleepCalls } = createRecordingClock();
+            const { service, clansRepo, subscriptionRepo, transport } = createHarness({
+                clock,
+                updateRetry: {
+                    maxAttempts: 3,
+                    baseDelayMs: 100,
+                    jitterRatio: 0,
+                },
+            });
+
+            clansRepo.insertMinimalClan('#2PPLQ');
+            subscriptionRepo.saveTelegramChat(9004, 0, 'Owner');
+            subscriptionRepo.subscribeToChat(9004, 0, '#2PPLQ', 'management');
+            expect(subscriptionRepo.getSubscription(9004, 0, '#2PPLQ')?.mirrorRuleEnabled).toBe(
+                false,
+            );
+
+            let editCalls = 0;
+            transport.editMessageTextResponder = () => {
+                editCalls += 1;
+                if (editCalls === 1) {
+                    return Promise.resolve({
+                        ok: false,
+                        error_code: 502,
+                        description: 'Bad Gateway',
+                    });
+                }
+                return Promise.resolve({ ok: true, result: true });
+            };
+
+            await service.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 5604,
+                    queryId: 'mirror-retry-1',
+                    chatId: 9004,
+                    chatType: 'private',
+                    userId: 9004,
+                    data: 'settings:mirror:#2PPLQ',
+                }),
+            );
+
+            expect(editCalls).toBe(2);
+            expect(sleepCalls).toEqual([100]);
+            expect(subscriptionRepo.getSubscription(9004, 0, '#2PPLQ')?.mirrorRuleEnabled).toBe(
+                true,
+            );
+            expect(transport.answeredCallbackQueries()).toHaveLength(1);
+            expect(String(transport.editedMessages().at(-1)?.text)).toContain(
+                'Первая атака не по зеркалу: вкл',
+            );
+        });
+
+        it('sends best-effort temporary error reply/alert when retries are exhausted on commands and callbacks', async () => {
+            const { clock, sleepCalls } = createRecordingClock();
+            const notify = vi.fn();
+            const { service, clansRepo, subscriptionRepo, transactionManager, transport } =
+                createHarness({
+                    clock,
+                    clanManager: { notify },
+                    updateRetry: {
+                        maxAttempts: 3,
+                        baseDelayMs: 100,
+                        jitterRatio: 0,
+                    },
+                });
+
+            transport.chatMembers.set(memberKey(-9005, 88), 'administrator');
+            const txSpy = vi
+                .spyOn(transactionManager, 'retryInTransaction')
+                .mockImplementation(() => {
+                    throw new DatabaseError('sqlite busy', { sqliteCode: 'SQLITE_BUSY' });
+                });
+
+            await service.handleUpdate(
+                makeMessageUpdate({
+                    updateId: 5605,
+                    chatId: -9005,
+                    chatType: 'supergroup',
+                    title: 'Forum Group',
+                    userId: 88,
+                    messageThreadId: 42,
+                    text: '/link #2PPLQ',
+                }),
+            );
+            txSpy.mockRestore();
+
+            expect(sleepCalls).toEqual([100, 200]);
+            expect(notify).not.toHaveBeenCalled();
+            expect(subscriptionRepo.hasSubscription(-9005, 42, '#2PPLQ')).toBe(false);
+            expect(transport.sentMessages()).toHaveLength(1);
+            expect(transport.sentMessages()[0]?.text).toBe(TEMPORARY_UPDATE_ERROR_TEXT);
+            expect(transport.sentMessages()[0]?.message_thread_id).toBe(42);
+
+            // Callback query exhausted on SQLITE_BUSY -> best-effort show_alert: true
+            clansRepo.insertMinimalClan('#2PPLQ');
+            subscriptionRepo.saveTelegramChat(9006, 0, 'Owner');
+            subscriptionRepo.subscribeToChat(9006, 0, '#2PPLQ', 'management');
+
+            const readSpy = vi
+                .spyOn(subscriptionRepo, 'getSubscriptionSummariesForDestination')
+                .mockImplementation(() => {
+                    throw new DatabaseError('database is locked');
+                });
+
+            await service.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 5606,
+                    queryId: 'cb-exhausted-1',
+                    chatId: 9006,
+                    chatType: 'private',
+                    userId: 9006,
+                    data: 'clans:list',
+                }),
+            );
+            readSpy.mockRestore();
+
+            expect(sleepCalls).toEqual([100, 200, 100, 200]);
+            expect(transport.answeredCallbackQueries()).toEqual([
+                {
+                    callback_query_id: 'cb-exhausted-1',
+                    text: TEMPORARY_CALLBACK_ERROR_TEXT,
+                    show_alert: true,
+                },
+            ]);
+            expect(transport.editedMessages()).toHaveLength(0);
+
+            // Even if best-effort sendMessage also fails with 503, update completes cleanly without throwing
+            transport.sendMessageResponder = () =>
+                Promise.resolve({
+                    ok: false,
+                    error_code: 503,
+                    description: 'Service Unavailable',
+                });
+            await expect(
+                service.handleUpdate(
+                    makeMessageUpdate({
+                        updateId: 5607,
+                        chatId: 9006,
+                        chatType: 'private',
+                        userId: 9006,
+                        text: '/start',
+                    }),
+                ),
+            ).resolves.toBeUndefined();
+        });
+
+        it('retries my_chat_member idempotently on transient SQLITE_BUSY and makes zero Telegram HTTP calls', async () => {
+            const { clock, sleepCalls } = createRecordingClock();
+            const { service, clansRepo, subscriptionRepo, transactionManager, transport } =
+                createHarness({
+                    clock,
+                    updateRetry: {
+                        maxAttempts: 3,
+                        baseDelayMs: 150,
+                        jitterRatio: 0,
+                    },
+                });
+
+            clansRepo.insertMinimalClan('#2PPLQ');
+            subscriptionRepo.saveTelegramChat(-9007, 0, 'Clan Group');
+            subscriptionRepo.subscribeToChat(-9007, 0, '#2PPLQ', 'players');
+
+            const originalRetryInTx =
+                transactionManager.retryInTransaction.bind(transactionManager);
+            let txCalls = 0;
+            const txSpy = vi
+                .spyOn(transactionManager, 'retryInTransaction')
+                .mockImplementation((operation) => {
+                    txCalls += 1;
+                    if (txCalls === 1) {
+                        throw new DatabaseError('sqlite busy', { sqliteCode: 'SQLITE_BUSY' });
+                    }
+                    return originalRetryInTx(operation);
+                });
+
+            const myChatMemberUpdate = {
+                update_id: 5608,
+                my_chat_member: {
+                    chat: { id: -9007, type: 'group', title: 'Clan Group' },
+                    from: { id: 100, is_bot: false, first_name: 'Admin' },
+                    date: 1_700_000_000,
+                    old_chat_member: {
+                        status: 'administrator',
+                        user: TEST_BOT_INFO,
+                    },
+                    new_chat_member: {
+                        status: 'kicked',
+                        user: TEST_BOT_INFO,
+                    },
+                },
+            } as unknown as Update;
+
+            await service.handleUpdate(myChatMemberUpdate);
+            txSpy.mockRestore();
+
+            expect(txCalls).toBe(2);
+            expect(sleepCalls).toEqual([150]);
+            expect(subscriptionRepo.hasSubscription(-9007, 0, '#2PPLQ')).toBe(false);
+            expect(clansRepo.isClanTracked('#2PPLQ')).toBe(false);
+            expect(transport.calls).toHaveLength(0);
+
+            // Re-delivering the same my_chat_member update is a safe idempotent no-op
+            await service.handleUpdate(myChatMemberUpdate);
+            expect(transport.calls).toHaveLength(0);
+        });
+
+        it('skips permanent errors and malformed or unsupported updates without retrying or blocking getUpdates', async () => {
+            const { clock, sleepCalls } = createRecordingClock();
+            const { service, subscriptionRepo, transport } = createHarness({
+                clock,
+                updateRetry: {
+                    maxAttempts: 3,
+                    baseDelayMs: 250,
+                    jitterRatio: 0,
+                },
+            });
+
+            const controller = new AbortController();
+            let pollCount = 0;
+
+            transport.getUpdatesResponder = async (payload, signal) => {
+                if (payload.limit === 1 || controller.signal.aborted) {
+                    return { ok: true, result: [] };
+                }
+
+                pollCount += 1;
+
+                if (pollCount === 1) {
+                    // Malformed message (missing chat), malformed callback_query (missing message),
+                    // malformed my_chat_member (missing new_chat_member), and unsupported update
+                    return {
+                        ok: true,
+                        result: [
+                            { update_id: 10, message: { message_id: 1, date: 1_700_000_000 } },
+                            { update_id: 11, callback_query: { id: 'bad-cb' } },
+                            {
+                                update_id: 12,
+                                my_chat_member: { chat: null },
+                            },
+                            { update_id: 13 },
+                        ],
+                    };
+                }
+
+                if (pollCount === 2) {
+                    // Permanent Telegram 403 error on /start must NOT be retried
+                    transport.failSendMessage = true;
+                    return {
+                        ok: true,
+                        result: [
+                            makeMessageUpdate({
+                                updateId: 14,
+                                chatId: 9010,
+                                chatType: 'private',
+                                userId: 9010,
+                                text: '/start',
+                            }),
+                        ],
+                    };
+                }
+
+                if (pollCount === 3) {
+                    // Subsequent valid /link update still succeeds immediately
+                    transport.failSendMessage = false;
+                    return {
+                        ok: true,
+                        result: [
+                            makeMessageUpdate({
+                                updateId: 15,
+                                chatId: 9010,
+                                chatType: 'private',
+                                userId: 9010,
+                                text: '/link #2PPLQ',
+                            }),
+                        ],
+                    };
+                }
+
+                return await new Promise<ApiResponse<unknown>>((_resolve, reject) => {
+                    queueMicrotask(() => {
+                        controller.abort();
+                    });
+                    signal?.addEventListener(
+                        'abort',
+                        () => {
+                            const err = new Error('Aborted');
+                            err.name = 'AbortError';
+                            reject(err);
+                        },
+                        { once: true },
+                    );
+                });
+            };
+
+            await service.start(controller.signal);
+
+            expect(pollCount).toBe(4);
+            expect(sleepCalls).toEqual([]);
+            expect(subscriptionRepo.hasSubscription(9010, 0, '#2PPLQ')).toBe(true);
+            // 1 failed 403 sendMessage (not retried) + 1 successful /link reply
+            expect(transport.sentMessages()).toHaveLength(2);
+        });
+
+        it('cancels retry backoff immediately on AbortSignal without running further attempts or sending error replies', async () => {
+            const fakeClock = new FakeClock(1_700_000_000_000);
+            const { service, transactionManager, subscriptionRepo, transport } = createHarness({
+                clock: fakeClock,
+                updateRetry: {
+                    maxAttempts: 3,
+                    baseDelayMs: 500,
+                    jitterRatio: 0,
+                },
+            });
+
+            let resolveEnteredSleep: (() => void) | undefined;
+            const enteredSleep = new Promise<void>((resolve) => {
+                resolveEnteredSleep = resolve;
+            });
+            const originalSleep = fakeClock.sleep.bind(fakeClock);
+            vi.spyOn(fakeClock, 'sleep').mockImplementation((ms, signal) => {
+                const promise = originalSleep(ms, signal);
+                resolveEnteredSleep?.();
+                return promise;
+            });
+
+            let attempts = 0;
+            const txSpy = vi
+                .spyOn(transactionManager, 'retryInTransaction')
+                .mockImplementation(() => {
+                    attempts += 1;
+                    throw new DatabaseError('sqlite busy', { sqliteCode: 'SQLITE_BUSY' });
+                });
+
+            const controller = new AbortController();
+            const updatePromise = service.handleUpdate(
+                makeMessageUpdate({
+                    updateId: 5610,
+                    chatId: 9020,
+                    chatType: 'private',
+                    userId: 9020,
+                    text: '/link #2PPLQ',
+                }),
+                controller.signal,
+            );
+
+            // Wait deterministically until the handler enters retry backoff sleep
+            await enteredSleep;
+            expect(attempts).toBe(1);
+            expect(fakeClock.pendingSleepCount()).toBe(1);
+
+            controller.abort();
+            await updatePromise;
+            txSpy.mockRestore();
+
+            expect(attempts).toBe(1);
+            expect(fakeClock.pendingSleepCount()).toBe(0);
+            expect(subscriptionRepo.hasSubscription(9020, 0, '#2PPLQ')).toBe(false);
+            expect(transport.sentMessages()).toHaveLength(0);
+        });
+
+        it('rejects invalid updateRetry configuration in TelegramBotService constructor', () => {
+            expect(() => createHarness({ updateRetry: { maxAttempts: 0 } })).toThrow(
+                ValidationError,
+            );
+            expect(() => createHarness({ updateRetry: { baseDelayMs: -1 } })).toThrow(
+                ValidationError,
+            );
+            expect(() =>
+                createHarness({ updateRetry: { baseDelayMs: 500, maxDelayMs: 100 } }),
+            ).toThrow(ValidationError);
+            expect(() => createHarness({ updateRetry: { jitterRatio: 1.5 } })).toThrow(
+                ValidationError,
+            );
+            expect(() => createHarness({ updateRetry: { jitterRatio: -0.1 } })).toThrow(
+                ValidationError,
+            );
         });
     });
 });

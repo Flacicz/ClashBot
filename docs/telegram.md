@@ -55,7 +55,26 @@ Telegram-слой разделён на два независимых компо
     Supercell Fan Content Policy. Ошибка любого из этих вызовов логируется на уровне `warn` и не прерывает запуск polling.
 - Остановка интегрирована с общим `AbortSignal`: вызывается `bot.stop()`, а `installTransportGuards()` при остановке
   ограничивает завершающий `getUpdates` без внешнего сигнала таймаутом `2000 мс` (`DEFAULT_STOP_CONFIRMATION_TIMEOUT_MS`).
-- Необработанные ошибки обработчиков перехватываются `bot.catch` и логируются (отмена при shutdown логируется на `info`).
+- **Ограниченный внутренний retry при временных сбоях обработки обновлений**:
+  - диспетчеризация `message`, `callback_query` и `my_chat_member` обёрнута в ограниченный цикл повторов (по умолчанию до
+    `3` попыток — `DEFAULT_UPDATE_RETRY_MAX_ATTEMPTS = 3`) с экспоненциальной задержкой + случайным jitter
+    (`DEFAULT_UPDATE_RETRY_BASE_DELAY_MS = 250 мс`, `DEFAULT_UPDATE_RETRY_MAX_DELAY_MS = 5000 мс`,
+    `DEFAULT_UPDATE_RETRY_JITTER_RATIO = 0.25`), учётом `parameters.retry_after` (задержка не меньше `retry_after`) и
+    немедленной отменой ожидания по `AbortSignal`;
+  - повторяются **только временные ошибки**: `DatabaseError` / SQLite lock (`SQLITE_BUSY*`, `SQLITE_LOCKED*`), сетевые
+    `HttpError` и ответы Telegram Bot API `429` / `5xx`;
+  - постоянные ошибки (Telegram `4xx` кроме `429`, прочие `DatabaseError`, ошибки валидации/типов) и повреждённые или
+    неподдерживаемые обновления логируются и пропускаются без повторов и без бесконечной блокировки `getUpdates`;
+  - повторная попытка внутри одного обновления сохраняет идемпотентность: лимит `CommandRateLimiter` списывается не более
+    одного раза на обновление, результат lookup клана в `/link` и уже зафиксированные в SQLite мутации (`/link`, `/unlink`,
+    `clans:unlink_confirm`, `settings:*`) не выполняются повторно при временном сбое отправки ответа, а `my_chat_member`
+    остаётся идемпотентным без исходящих HTTP-вызовов к Telegram;
+  - при исчерпании всех попыток для пользовательской команды выполняется best-effort отправка сообщения о временной ошибке
+    (`TEMPORARY_UPDATE_ERROR_TEXT`, с сохранением `message_thread_id`), для `callback_query` — best-effort
+    `answerCallbackQuery({ show_alert: true })` (`TEMPORARY_CALLBACK_ERROR_TEXT`), а для `my_chat_member` и служебных
+    сообщений миграции чата — только логирование и пропуск;
+  - необработанные ошибки за пределами обёртки дополнительно перехватываются `bot.catch` и логируются (отмена при shutdown
+    логируется на `info`).
 
 ## Команды и валидация тега клана
 

@@ -14,17 +14,19 @@ import { SystemClock, type Clock } from '../common/clock.js';
 import { DatabaseError, isAbortError, ValidationError } from '../common/errors.js';
 import { escapeHtml } from '../common/formatUtils.js';
 import { DEFAULT_MAX_TRACKED_CLANS } from '../config/configSchema.js';
-import type {
-    ClansRepo,
-    ClanSubscriptionSummary,
-    ClanwarRepo,
-    ClanwarsLeagueRepo,
-    DomainEventsRepo,
-    NotificationRepo,
-    RaidRepo,
-    SubscriptionRecord,
-    SubscriptionRepo,
-    TransactionManager,
+import {
+    extractSqliteCode,
+    isSqliteBusyError,
+    type ClansRepo,
+    type ClanSubscriptionSummary,
+    type ClanwarRepo,
+    type ClanwarsLeagueRepo,
+    type DomainEventsRepo,
+    type NotificationRepo,
+    type RaidRepo,
+    type SubscriptionRecord,
+    type SubscriptionRepo,
+    type TransactionManager,
 } from '../database/index.js';
 import { createLogger, type Logger } from '../logging/logger.js';
 import {
@@ -132,6 +134,14 @@ export const TELEGRAM_BOT_ALLOWED_UPDATES = [
 export const DEFAULT_POLLING_TIMEOUT_SECONDS = 2;
 export const DEFAULT_STOP_CONFIRMATION_TIMEOUT_MS = 2_000;
 export const DEFAULT_MAX_CLANS_PER_DESTINATION = 5;
+export const DEFAULT_UPDATE_RETRY_MAX_ATTEMPTS = 3;
+export const DEFAULT_UPDATE_RETRY_BASE_DELAY_MS = 250;
+export const DEFAULT_UPDATE_RETRY_MAX_DELAY_MS = 5_000;
+export const DEFAULT_UPDATE_RETRY_JITTER_RATIO = 0.25;
+export const TEMPORARY_UPDATE_ERROR_TEXT =
+    'Временная ошибка при обработке команды. Попробуйте ещё раз позже.';
+export const TEMPORARY_CALLBACK_ERROR_TEXT =
+    'Временная ошибка при обработке запроса. Попробуйте ещё раз позже.';
 
 export const SUPERCELL_FAN_CONTENT_DISCLAIMER =
     'ClashBot — неофициальный фанатский проект, не связанный с Supercell и не одобренный ею. ' +
@@ -201,6 +211,14 @@ const PERMISSION_CHECK_ERROR_TEXT =
 
 export type ClanLookupApiClient = Pick<ClashOfClansApi, 'getCompleteClanData'>;
 
+export interface UpdateRetryOptions {
+    readonly maxAttempts?: number;
+    readonly baseDelayMs?: number;
+    readonly maxDelayMs?: number;
+    readonly jitterRatio?: number;
+    readonly random?: () => number;
+}
+
 export interface TelegramBotServiceDependencies {
     readonly telegramToken: string;
     readonly attackGuideCatalog: AttackGuideCatalog;
@@ -223,6 +241,7 @@ export interface TelegramBotServiceDependencies {
     readonly botConfig?: BotConfig<Context>;
     readonly pollingTimeoutSeconds?: number;
     readonly stopConfirmationTimeoutMs?: number;
+    readonly updateRetry?: UpdateRetryOptions;
 }
 
 type GrammyAbortSignal = Parameters<Context['api']['getChatMember']>[2];
@@ -297,6 +316,36 @@ type LinkClanOutcome =
           readonly clanName: string;
       };
 
+type TransientUpdateErrorReason =
+    'sqlite_busy' | 'telegram_network' | 'telegram_rate_limit' | 'telegram_5xx';
+
+interface TransientUpdateErrorInfo {
+    readonly reason: TransientUpdateErrorReason;
+    readonly statusCode?: number;
+    readonly retryAfterMs?: number;
+}
+
+interface UpdateExecutionState {
+    userCommandTarget?: {
+        readonly chatId: number;
+        readonly messageThreadId: number;
+    };
+    callbackContext?: CallbackContext;
+    rateLimitPassed?: boolean;
+    callbackAnswered?: boolean;
+    linkLookup?: ClanLookupOutcome;
+    linkCommittedReply?: {
+        readonly text: string;
+        readonly replyMarkup?: InlineKeyboardMarkup;
+    };
+    unlinkCommittedReply?: {
+        readonly text: string;
+    };
+    unlinkCallbackCommitted?: UnlinkClanResult;
+    settingsCallbackCommitted?: SettingsActionOutcome;
+    videoGuideFirstMessageSent?: boolean;
+}
+
 function assertPositiveInteger(value: number, name: string): number {
     if (!Number.isSafeInteger(value) || value < 1) {
         throw new ValidationError(
@@ -305,6 +354,110 @@ function assertPositiveInteger(value: number, name: string): number {
         );
     }
     return value;
+}
+
+function assertNonNegativeFiniteNumber(value: number, name: string): number {
+    if (!Number.isFinite(value) || value < 0) {
+        throw new ValidationError(
+            `TelegramBotService ${name} must be a non-negative finite number, got ${String(value)}`,
+            { context: { [name]: value } },
+        );
+    }
+    return value;
+}
+
+function assertJitterRatio(value: number): number {
+    if (!Number.isFinite(value) || value < 0 || value > 1) {
+        throw new ValidationError(
+            `TelegramBotService updateRetry.jitterRatio must be in [0, 1], got ${String(value)}`,
+            { context: { jitterRatio: value } },
+        );
+    }
+    return value;
+}
+
+const SQLITE_LOCK_MESSAGE_PATTERN =
+    /\b(?:sqlite_busy|sqlite_locked)\b|database (?:is|table is) locked/i;
+
+function isTransientSqliteError(error: unknown): boolean {
+    if (isSqliteBusyError(error)) {
+        return true;
+    }
+
+    const sqliteCode = extractSqliteCode(error);
+    if (sqliteCode === 'SQLITE_LOCKED' || (sqliteCode?.startsWith('SQLITE_LOCKED_') ?? false)) {
+        return true;
+    }
+
+    if (
+        error instanceof DatabaseError &&
+        error.sqliteCode === undefined &&
+        SQLITE_LOCK_MESSAGE_PATTERN.test(error.message)
+    ) {
+        return true;
+    }
+
+    return false;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null;
+}
+
+function hasValidMessageChat(message: unknown): message is Message {
+    if (!isRecord(message)) {
+        return false;
+    }
+    const chat = message.chat;
+    return isRecord(chat) && typeof chat.id === 'number' && Number.isSafeInteger(chat.id);
+}
+
+function extractValidSenderId(from: unknown): number | null {
+    if (!isRecord(from)) {
+        return null;
+    }
+    return typeof from.id === 'number' && Number.isSafeInteger(from.id) ? from.id : null;
+}
+
+function hasValidMyChatMemberPayload(update: unknown): update is ChatMemberUpdated {
+    if (!isRecord(update)) {
+        return false;
+    }
+    const chat = update.chat;
+    const newMember = update.new_chat_member;
+    return (
+        isRecord(chat) &&
+        typeof chat.id === 'number' &&
+        Number.isSafeInteger(chat.id) &&
+        isRecord(newMember) &&
+        typeof newMember.status === 'string'
+    );
+}
+
+function extractOldChatMemberStatus(update: unknown): string {
+    if (!isRecord(update)) {
+        return 'unknown';
+    }
+    const oldMember = update.old_chat_member;
+    return isRecord(oldMember) && typeof oldMember.status === 'string'
+        ? oldMember.status
+        : 'unknown';
+}
+
+function extractGrammyRetryAfterMs(error: GrammyError): number | undefined {
+    const parameters: unknown = error.parameters;
+    if (!isRecord(parameters)) {
+        return undefined;
+    }
+    const retryAfterSeconds = parameters.retry_after;
+    if (
+        typeof retryAfterSeconds !== 'number' ||
+        !Number.isFinite(retryAfterSeconds) ||
+        retryAfterSeconds <= 0
+    ) {
+        return undefined;
+    }
+    return Math.ceil(retryAfterSeconds * 1_000);
 }
 
 function isMessageNotModifiedError(error: unknown): boolean {
@@ -376,6 +529,11 @@ export class TelegramBotService {
     private readonly logger: Logger;
     private readonly pollingTimeoutSeconds: number;
     private readonly stopConfirmationTimeoutMs: number;
+    private readonly updateRetryMaxAttempts: number;
+    private readonly updateRetryBaseDelayMs: number;
+    private readonly updateRetryMaxDelayMs: number;
+    private readonly updateRetryJitterRatio: number;
+    private readonly updateRetryRandom: () => number;
     private activeSignal: AbortSignal | undefined;
 
     constructor(deps: TelegramBotServiceDependencies) {
@@ -425,6 +583,34 @@ export class TelegramBotService {
         this.pollingTimeoutSeconds = deps.pollingTimeoutSeconds ?? DEFAULT_POLLING_TIMEOUT_SECONDS;
         this.stopConfirmationTimeoutMs =
             deps.stopConfirmationTimeoutMs ?? DEFAULT_STOP_CONFIRMATION_TIMEOUT_MS;
+        this.updateRetryMaxAttempts = assertPositiveInteger(
+            deps.updateRetry?.maxAttempts ?? DEFAULT_UPDATE_RETRY_MAX_ATTEMPTS,
+            'updateRetry.maxAttempts',
+        );
+        this.updateRetryBaseDelayMs = assertNonNegativeFiniteNumber(
+            deps.updateRetry?.baseDelayMs ?? DEFAULT_UPDATE_RETRY_BASE_DELAY_MS,
+            'updateRetry.baseDelayMs',
+        );
+        this.updateRetryMaxDelayMs = assertNonNegativeFiniteNumber(
+            deps.updateRetry?.maxDelayMs ??
+                Math.max(DEFAULT_UPDATE_RETRY_MAX_DELAY_MS, this.updateRetryBaseDelayMs),
+            'updateRetry.maxDelayMs',
+        );
+        if (this.updateRetryMaxDelayMs < this.updateRetryBaseDelayMs) {
+            throw new ValidationError(
+                `TelegramBotService updateRetry.maxDelayMs (${String(this.updateRetryMaxDelayMs)}) must not be less than updateRetry.baseDelayMs (${String(this.updateRetryBaseDelayMs)})`,
+                {
+                    context: {
+                        baseDelayMs: this.updateRetryBaseDelayMs,
+                        maxDelayMs: this.updateRetryMaxDelayMs,
+                    },
+                },
+            );
+        }
+        this.updateRetryJitterRatio = assertJitterRatio(
+            deps.updateRetry?.jitterRatio ?? DEFAULT_UPDATE_RETRY_JITTER_RATIO,
+        );
+        this.updateRetryRandom = deps.updateRetry?.random ?? Math.random;
 
         const defaultRequestTimeoutSeconds = Math.max(10, this.pollingTimeoutSeconds + 5);
         const mergedBotConfig: BotConfig<Context> = {
@@ -444,8 +630,19 @@ export class TelegramBotService {
         return this.bot.isRunning();
     }
 
-    async handleUpdate(update: Update): Promise<void> {
-        await this.bot.handleUpdate(update);
+    async handleUpdate(update: Update, signal?: AbortSignal): Promise<void> {
+        if (signal === undefined) {
+            await this.bot.handleUpdate(update);
+            return;
+        }
+
+        const previousSignal = this.activeSignal;
+        this.activeSignal = signal;
+        try {
+            await this.bot.handleUpdate(update);
+        } finally {
+            this.activeSignal = previousSignal;
+        }
     }
 
     async start(signal?: AbortSignal): Promise<void> {
@@ -614,21 +811,40 @@ export class TelegramBotService {
             if (this.activeSignal?.aborted) {
                 return;
             }
-            await this.handleMessage(ctx.api, ctx.message, ctx.me.username);
+            const state: UpdateExecutionState = {};
+            await this.executeUpdateWithRetry({
+                updateId: ctx.update.update_id,
+                updateType: 'message',
+                run: () => this.handleMessage(ctx.api, ctx.message, ctx.me.username, state),
+                onExhausted: () => this.sendBestEffortMessageError(ctx.api, state),
+            });
         });
 
         this.bot.on('callback_query', async (ctx) => {
             if (this.activeSignal?.aborted) {
                 return;
             }
-            await this.handleCallbackQuery(ctx.api, ctx.callbackQuery);
+            const state: UpdateExecutionState = {};
+            await this.executeUpdateWithRetry({
+                updateId: ctx.update.update_id,
+                updateType: 'callback_query',
+                run: () => this.handleCallbackQuery(ctx.api, ctx.callbackQuery, state),
+                onExhausted: () => this.sendBestEffortCallbackError(ctx.api, state),
+            });
         });
 
-        this.bot.on('my_chat_member', (ctx) => {
+        this.bot.on('my_chat_member', async (ctx) => {
             if (this.activeSignal?.aborted) {
                 return;
             }
-            this.handleMyChatMember(ctx.myChatMember);
+            await this.executeUpdateWithRetry({
+                updateId: ctx.update.update_id,
+                updateType: 'my_chat_member',
+                run: () => {
+                    this.handleMyChatMember(ctx.myChatMember);
+                    return Promise.resolve();
+                },
+            });
         });
     }
 
@@ -642,7 +858,230 @@ export class TelegramBotService {
         if (error instanceof HttpError && isAbortError(error.error)) {
             return true;
         }
+        if (error instanceof Error && error.cause !== undefined && isAbortError(error.cause)) {
+            return true;
+        }
         return false;
+    }
+
+    private classifyTransientUpdateError(error: unknown): TransientUpdateErrorInfo | null {
+        if (this.isCancelledError(error)) {
+            return null;
+        }
+
+        if (isTransientSqliteError(error)) {
+            return { reason: 'sqlite_busy' };
+        }
+
+        if (error instanceof HttpError) {
+            return { reason: 'telegram_network' };
+        }
+
+        if (error instanceof GrammyError) {
+            const statusCode =
+                typeof error.error_code === 'number' && Number.isInteger(error.error_code)
+                    ? error.error_code
+                    : undefined;
+            const retryAfterMs = extractGrammyRetryAfterMs(error);
+
+            if (statusCode === 429 || retryAfterMs !== undefined) {
+                return {
+                    reason: 'telegram_rate_limit',
+                    statusCode: 429,
+                    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+                };
+            }
+
+            if (statusCode !== undefined && statusCode >= 500 && statusCode <= 599) {
+                return {
+                    reason: 'telegram_5xx',
+                    statusCode,
+                };
+            }
+        }
+
+        return null;
+    }
+
+    private computeUpdateRetryDelayMs(attempt: number, retryAfterMs?: number): number {
+        const exponentialBaseMs = Math.min(
+            this.updateRetryMaxDelayMs,
+            this.updateRetryBaseDelayMs * 2 ** (attempt - 1),
+        );
+        const rawRandom = this.updateRetryRandom();
+        const clampedRandom = Number.isFinite(rawRandom) ? Math.min(1, Math.max(0, rawRandom)) : 0;
+        const jitterMs = Math.round(
+            exponentialBaseMs * this.updateRetryJitterRatio * clampedRandom,
+        );
+        const backoffMs = exponentialBaseMs + jitterMs;
+
+        if (retryAfterMs !== undefined) {
+            return Math.max(backoffMs, retryAfterMs);
+        }
+
+        return backoffMs;
+    }
+
+    private async executeUpdateWithRetry(params: {
+        readonly updateId: number;
+        readonly updateType: 'message' | 'callback_query' | 'my_chat_member';
+        readonly run: () => Promise<void>;
+        readonly onExhausted?: () => Promise<void>;
+    }): Promise<void> {
+        const { updateId, updateType, run, onExhausted } = params;
+
+        for (let attempt = 1; attempt <= this.updateRetryMaxAttempts; attempt += 1) {
+            if (this.activeSignal?.aborted) {
+                this.logger.info(
+                    { updateId, updateType, attempt },
+                    'Update processing cancelled during shutdown',
+                );
+                return;
+            }
+
+            try {
+                await run();
+                if (attempt > 1) {
+                    this.logger.info(
+                        { updateId, updateType, attempt, maxAttempts: this.updateRetryMaxAttempts },
+                        'Telegram update succeeded after retry',
+                    );
+                }
+                return;
+            } catch (error: unknown) {
+                if (this.isCancelledError(error)) {
+                    this.logger.info(
+                        { updateId, updateType, attempt },
+                        'Update processing cancelled during shutdown',
+                    );
+                    return;
+                }
+
+                const transient = this.classifyTransientUpdateError(error);
+                if (transient === null) {
+                    this.logger.error(
+                        { err: error, updateId, updateType, attempt },
+                        'Skipping Telegram update after non-retryable error',
+                    );
+                    return;
+                }
+
+                if (attempt >= this.updateRetryMaxAttempts) {
+                    this.logger.error(
+                        {
+                            err: error,
+                            updateId,
+                            updateType,
+                            attempts: attempt,
+                            maxAttempts: this.updateRetryMaxAttempts,
+                            reason: transient.reason,
+                            ...(transient.statusCode !== undefined
+                                ? { statusCode: transient.statusCode }
+                                : {}),
+                            ...(transient.retryAfterMs !== undefined
+                                ? { retryAfterMs: transient.retryAfterMs }
+                                : {}),
+                        },
+                        'Exhausted retries for transient Telegram update error',
+                    );
+
+                    if (onExhausted !== undefined && !this.activeSignal?.aborted) {
+                        await onExhausted();
+                    }
+                    return;
+                }
+
+                const delayMs = this.computeUpdateRetryDelayMs(attempt, transient.retryAfterMs);
+                this.logger.warn(
+                    {
+                        err: error,
+                        updateId,
+                        updateType,
+                        attempt,
+                        nextAttempt: attempt + 1,
+                        maxAttempts: this.updateRetryMaxAttempts,
+                        delayMs,
+                        reason: transient.reason,
+                        ...(transient.statusCode !== undefined
+                            ? { statusCode: transient.statusCode }
+                            : {}),
+                        ...(transient.retryAfterMs !== undefined
+                            ? { retryAfterMs: transient.retryAfterMs }
+                            : {}),
+                    },
+                    'Retrying Telegram update after transient error',
+                );
+
+                try {
+                    await this.clock.sleep(delayMs, this.activeSignal);
+                } catch (sleepError: unknown) {
+                    if (this.isCancelledError(sleepError)) {
+                        this.logger.info(
+                            {
+                                updateId,
+                                updateType,
+                                attempt,
+                                maxAttempts: this.updateRetryMaxAttempts,
+                            },
+                            'Update retry backoff cancelled during shutdown',
+                        );
+                        return;
+                    }
+                    throw sleepError;
+                }
+            }
+        }
+    }
+
+    private async sendBestEffortMessageError(
+        api: Context['api'],
+        state: UpdateExecutionState,
+    ): Promise<void> {
+        const target = state.userCommandTarget;
+        if (target === undefined || this.activeSignal?.aborted) {
+            return;
+        }
+
+        try {
+            await this.sendHtmlMessage(
+                api,
+                target.chatId,
+                TEMPORARY_UPDATE_ERROR_TEXT,
+                target.messageThreadId,
+            );
+        } catch (error: unknown) {
+            if (this.isCancelledError(error)) {
+                return;
+            }
+            this.logger.warn(
+                {
+                    err: error,
+                    chatId: target.chatId,
+                    messageThreadId: target.messageThreadId,
+                },
+                'Failed to send best-effort temporary error message after update retry exhaustion',
+            );
+        }
+    }
+
+    private async sendBestEffortCallbackError(
+        api: Context['api'],
+        state: UpdateExecutionState,
+    ): Promise<void> {
+        const context = state.callbackContext;
+        if (context === undefined || this.activeSignal?.aborted) {
+            return;
+        }
+
+        await this.safeAnswerCallbackQuery(
+            api,
+            context.queryId,
+            {
+                text: TEMPORARY_CALLBACK_ERROR_TEXT,
+                show_alert: true,
+            },
+            state,
+        );
     }
 
     private async sendHtmlMessage(
@@ -699,9 +1138,17 @@ export class TelegramBotService {
         api: Context['api'],
         queryId: string,
         other?: Parameters<Context['api']['answerCallbackQuery']>[1],
+        state?: UpdateExecutionState,
     ): Promise<void> {
+        if (other === undefined && state?.callbackAnswered === true) {
+            return;
+        }
+
         try {
             await api.answerCallbackQuery(queryId, other, toGrammyAbortSignal(this.activeSignal));
+            if (state !== undefined) {
+                state.callbackAnswered = true;
+            }
         } catch (error: unknown) {
             if (this.isCancelledError(error)) {
                 return;
@@ -712,9 +1159,16 @@ export class TelegramBotService {
 
     private async handleMessage(
         api: Context['api'],
-        message: Message,
+        rawMessage: unknown,
         ownBotUsername: string,
+        state: UpdateExecutionState,
     ): Promise<void> {
+        if (!hasValidMessageChat(rawMessage)) {
+            this.logger.warn('Ignoring malformed message update without valid chat context');
+            return;
+        }
+        const message = rawMessage;
+
         const migration = this.extractChatMigration(message);
         if (migration !== null) {
             this.handleChatMigration(migration.oldChatId, migration.newChatId, migration.newTitle);
@@ -735,26 +1189,34 @@ export class TelegramBotService {
         }
 
         const chatId = message.chat.id;
-        const messageThreadId = message.message_thread_id ?? GENERAL_CHAT_THREAD_ID;
+        const messageThreadId =
+            typeof message.message_thread_id === 'number' &&
+            Number.isSafeInteger(message.message_thread_id)
+                ? message.message_thread_id
+                : GENERAL_CHAT_THREAD_ID;
 
         if (command.kind === 'start') {
+            state.userCommandTarget = { chatId, messageThreadId };
             await this.sendStartMenu(api, chatId, messageThreadId);
             return;
         }
 
         if (command.kind === 'help') {
+            state.userCommandTarget = { chatId, messageThreadId };
             await this.sendHelpMessage(api, chatId, messageThreadId);
             return;
         }
 
         if (command.kind === 'unknown') {
             if (message.chat.type === 'private') {
+                state.userCommandTarget = { chatId, messageThreadId };
                 await this.sendHtmlMessage(api, chatId, UNKNOWN_COMMAND_TEXT, messageThreadId);
             }
             return;
         }
 
-        if (message.from === undefined) {
+        const userId = extractValidSenderId(message.from);
+        if (userId === null) {
             this.logger.warn(
                 { chatId, command: command.kind },
                 'Ignoring command message without sender metadata',
@@ -762,27 +1224,30 @@ export class TelegramBotService {
             return;
         }
 
-        const userId = message.from.id;
+        state.userCommandTarget = { chatId, messageThreadId };
 
-        const rateLimit = this.commandRateLimiter.consume(userId);
-        if (!rateLimit.allowed) {
-            this.logger.info(
-                {
+        if (!state.rateLimitPassed) {
+            const rateLimit = this.commandRateLimiter.consume(userId);
+            if (!rateLimit.allowed) {
+                this.logger.info(
+                    {
+                        chatId,
+                        messageThreadId,
+                        userId,
+                        command: command.kind,
+                        retryAfterMs: rateLimit.retryAfterMs,
+                    },
+                    'Rejected Telegram command due to per-user rate limit',
+                );
+                await this.sendHtmlMessage(
+                    api,
                     chatId,
+                    COMMAND_RATE_LIMIT_EXCEEDED_TEXT,
                     messageThreadId,
-                    userId,
-                    command: command.kind,
-                    retryAfterMs: rateLimit.retryAfterMs,
-                },
-                'Rejected Telegram command due to per-user rate limit',
-            );
-            await this.sendHtmlMessage(
-                api,
-                chatId,
-                COMMAND_RATE_LIMIT_EXCEEDED_TEXT,
-                messageThreadId,
-            );
-            return;
+                );
+                return;
+            }
+            state.rateLimitPassed = true;
         }
 
         if (command.kind === 'view') {
@@ -798,11 +1263,20 @@ export class TelegramBotService {
                 messageThreadId,
                 message.chat,
                 command,
+                state,
             );
             return;
         }
 
-        await this.handleUnlinkCommand(api, chatId, userId, messageThreadId, message.chat, command);
+        await this.handleUnlinkCommand(
+            api,
+            chatId,
+            userId,
+            messageThreadId,
+            message.chat,
+            command,
+            state,
+        );
     }
 
     private extractChatMigration(message: Message): {
@@ -910,6 +1384,9 @@ export class TelegramBotService {
                 );
             }
         } catch (error: unknown) {
+            if (isTransientSqliteError(error)) {
+                throw error;
+            }
             if (error instanceof DatabaseError) {
                 this.logger.error(
                     { err: error, oldChatId, newChatId },
@@ -921,8 +1398,16 @@ export class TelegramBotService {
         }
     }
 
-    private handleMyChatMember(update: ChatMemberUpdated): void {
+    private handleMyChatMember(rawUpdate: unknown): void {
+        if (!hasValidMyChatMemberPayload(rawUpdate)) {
+            this.logger.warn(
+                'Ignoring malformed my_chat_member update without required chat or member metadata',
+            );
+            return;
+        }
+        const update = rawUpdate;
         const newMember = update.new_chat_member;
+        const oldStatus = extractOldChatMemberStatus(update);
         const isUnavailable =
             newMember.status === 'kicked' ||
             newMember.status === 'left' ||
@@ -941,12 +1426,15 @@ export class TelegramBotService {
                 result = this.disableChatSubscriptionsFallback(chatId);
             }
         } catch (error: unknown) {
+            if (isTransientSqliteError(error)) {
+                throw error;
+            }
             if (error instanceof DatabaseError) {
                 this.logger.error(
                     {
                         err: error,
                         chatId,
-                        oldStatus: update.old_chat_member.status,
+                        oldStatus,
                         newStatus: newMember.status,
                     },
                     'Failed to disable Telegram subscriptions after my_chat_member update',
@@ -961,7 +1449,7 @@ export class TelegramBotService {
                 {
                     chatId,
                     chatType: update.chat.type,
-                    oldStatus: update.old_chat_member.status,
+                    oldStatus,
                     newStatus: newMember.status,
                     disabledSubscriptionIds: result.disabledSubscriptionIds,
                     disabledClanTags: result.disabledClanTags,
@@ -1187,7 +1675,19 @@ export class TelegramBotService {
         messageThreadId: number,
         chat: Chat,
         command: ClanSubscriptionCommand,
+        state: UpdateExecutionState,
     ): Promise<void> {
+        if (state.linkCommittedReply !== undefined) {
+            await this.sendHtmlMessage(
+                api,
+                chatId,
+                state.linkCommittedReply.text,
+                messageThreadId,
+                state.linkCommittedReply.replyMarkup,
+            );
+            return;
+        }
+
         const defaultPreset = resolveDefaultPreset(chat.type);
         if (defaultPreset === null) {
             await this.sendHtmlMessage(
@@ -1216,6 +1716,9 @@ export class TelegramBotService {
             if (this.isCancelledError(error)) {
                 return;
             }
+            if (this.classifyTransientUpdateError(error) !== null) {
+                throw error;
+            }
             this.logger.error({ err: error, chatId }, 'Failed to check permissions for /link');
             await this.sendHtmlMessage(api, chatId, PERMISSION_CHECK_ERROR_TEXT, messageThreadId);
             return;
@@ -1237,6 +1740,9 @@ export class TelegramBotService {
         try {
             precheck = this.evaluateLinkPrecheck(chatId, messageThreadId, clanTag);
         } catch (error: unknown) {
+            if (isTransientSqliteError(error)) {
+                throw error;
+            }
             if (error instanceof DatabaseError) {
                 this.logger.error(
                     { err: error, chatId, clanTag },
@@ -1310,10 +1816,11 @@ export class TelegramBotService {
             return;
         }
 
-        const lookup = await this.lookupClanForLink(clanTag);
+        const lookup = state.linkLookup ?? (await this.lookupClanForLink(clanTag));
         if (lookup.status === 'aborted' || this.activeSignal?.aborted) {
             return;
         }
+        state.linkLookup = lookup;
 
         if (lookup.status === 'not_found') {
             await this.sendHtmlMessage(
@@ -1338,6 +1845,9 @@ export class TelegramBotService {
                 clanData,
             );
         } catch (error: unknown) {
+            if (isTransientSqliteError(error)) {
+                throw error;
+            }
             if (error instanceof DatabaseError) {
                 this.logger.error({ err: error, chatId, clanTag }, 'Failed to link clan to chat');
                 await this.sendHtmlMessage(
@@ -1426,13 +1936,13 @@ export class TelegramBotService {
             messageThreadId,
         });
 
-        await this.sendHtmlMessage(
-            api,
-            chatId,
-            responseText,
-            messageThreadId,
-            makeSubscriptionSettingsEntryKeyboard(clanTag),
-        );
+        const replyMarkup = makeSubscriptionSettingsEntryKeyboard(clanTag);
+        state.linkCommittedReply = {
+            text: responseText,
+            replyMarkup,
+        };
+
+        await this.sendHtmlMessage(api, chatId, responseText, messageThreadId, replyMarkup);
     }
 
     private async handleUnlinkCommand(
@@ -1442,7 +1952,18 @@ export class TelegramBotService {
         messageThreadId: number,
         chat: Chat,
         command: ClanSubscriptionCommand,
+        state: UpdateExecutionState,
     ): Promise<void> {
+        if (state.unlinkCommittedReply !== undefined) {
+            await this.sendHtmlMessage(
+                api,
+                chatId,
+                state.unlinkCommittedReply.text,
+                messageThreadId,
+            );
+            return;
+        }
+
         if (!isSupportedTelegramChatType(chat.type)) {
             await this.sendHtmlMessage(
                 api,
@@ -1480,6 +2001,9 @@ export class TelegramBotService {
             if (this.isCancelledError(error)) {
                 return;
             }
+            if (this.classifyTransientUpdateError(error) !== null) {
+                throw error;
+            }
             this.logger.error({ err: error, chatId }, 'Failed to check permissions for /unlink');
             await this.sendHtmlMessage(api, chatId, PERMISSION_CHECK_ERROR_TEXT, messageThreadId);
             return;
@@ -1499,6 +2023,9 @@ export class TelegramBotService {
         try {
             unlinked = this.unlinkClanFromChat(chatId, messageThreadId, clanTag);
         } catch (error: unknown) {
+            if (isTransientSqliteError(error)) {
+                throw error;
+            }
             if (error instanceof DatabaseError) {
                 this.logger.error(
                     { err: error, chatId, clanTag },
@@ -1515,23 +2042,11 @@ export class TelegramBotService {
             throw error;
         }
 
-        if (!unlinked) {
-            await this.sendHtmlMessage(
-                api,
-                chatId,
-                `Этот чат не привязан к клану ${clanTag}.`,
-                messageThreadId,
-            );
-            return;
-        }
-
-        const destination = chat.type === 'private' ? 'Личный чат' : 'Общий чат';
-        await this.sendHtmlMessage(
-            api,
-            chatId,
-            `Готово! ${destination} отвязан от клана ${clanTag}.`,
-            messageThreadId,
-        );
+        const replyText = unlinked
+            ? `Готово! ${chat.type === 'private' ? 'Личный чат' : 'Общий чат'} отвязан от клана ${clanTag}.`
+            : `Этот чат не привязан к клану ${clanTag}.`;
+        state.unlinkCommittedReply = { text: replyText };
+        await this.sendHtmlMessage(api, chatId, replyText, messageThreadId);
     }
 
     private renderViewScreen(
@@ -1709,6 +2224,9 @@ export class TelegramBotService {
                 messageThreadId,
             );
         } catch (error: unknown) {
+            if (isTransientSqliteError(error)) {
+                throw error;
+            }
             if (error instanceof DatabaseError) {
                 this.logger.error(
                     { err: error, chatId, messageThreadId, view: command.view },
@@ -1752,6 +2270,9 @@ export class TelegramBotService {
         try {
             screen = this.renderViewScreen(command.view, resolution.subscription, 'command');
         } catch (error: unknown) {
+            if (isTransientSqliteError(error)) {
+                throw error;
+            }
             if (error instanceof DatabaseError) {
                 this.logger.error(
                     {
@@ -1776,12 +2297,18 @@ export class TelegramBotService {
         api: Context['api'],
         context: CallbackContext,
         callbackData: ViewCallbackData,
+        state: UpdateExecutionState,
     ): Promise<void> {
         if (!isSupportedTelegramChatType(context.chatType)) {
-            await this.safeAnswerCallbackQuery(api, context.queryId, {
-                text: 'Этот тип Telegram-чата пока не поддерживается.',
-                show_alert: true,
-            });
+            await this.safeAnswerCallbackQuery(
+                api,
+                context.queryId,
+                {
+                    text: 'Этот тип Telegram-чата пока не поддерживается.',
+                    show_alert: true,
+                },
+                state,
+            );
             return;
         }
 
@@ -1790,24 +2317,32 @@ export class TelegramBotService {
                 ? callbackData.view
                 : callbackData.kind;
 
-        const rateLimit = this.commandRateLimiter.consume(context.userId);
-        if (!rateLimit.allowed) {
-            this.logger.info(
-                {
-                    chatId: context.chatId,
-                    messageThreadId: context.messageThreadId,
-                    userId: context.userId,
-                    callbackKind: callbackData.kind,
-                    view: logView,
-                    retryAfterMs: rateLimit.retryAfterMs,
-                },
-                'Rejected Telegram view callback due to per-user rate limit',
-            );
-            await this.safeAnswerCallbackQuery(api, context.queryId, {
-                text: COMMAND_RATE_LIMIT_EXCEEDED_TEXT,
-                show_alert: true,
-            });
-            return;
+        if (!state.rateLimitPassed) {
+            const rateLimit = this.commandRateLimiter.consume(context.userId);
+            if (!rateLimit.allowed) {
+                this.logger.info(
+                    {
+                        chatId: context.chatId,
+                        messageThreadId: context.messageThreadId,
+                        userId: context.userId,
+                        callbackKind: callbackData.kind,
+                        view: logView,
+                        retryAfterMs: rateLimit.retryAfterMs,
+                    },
+                    'Rejected Telegram view callback due to per-user rate limit',
+                );
+                await this.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    {
+                        text: COMMAND_RATE_LIMIT_EXCEEDED_TEXT,
+                        show_alert: true,
+                    },
+                    state,
+                );
+                return;
+            }
+            state.rateLimitPassed = true;
         }
 
         if (callbackData.kind === 'view:open') {
@@ -1818,6 +2353,9 @@ export class TelegramBotService {
                     context.messageThreadId,
                 );
             } catch (error: unknown) {
+                if (isTransientSqliteError(error)) {
+                    throw error;
+                }
                 if (error instanceof DatabaseError) {
                     this.logger.error(
                         {
@@ -1828,10 +2366,15 @@ export class TelegramBotService {
                         },
                         'Failed to load subscriptions for view callback',
                     );
-                    await this.safeAnswerCallbackQuery(api, context.queryId, {
-                        text: VIEW_LOAD_ERROR_TEXT,
-                        show_alert: true,
-                    });
+                    await this.safeAnswerCallbackQuery(
+                        api,
+                        context.queryId,
+                        {
+                            text: VIEW_LOAD_ERROR_TEXT,
+                            show_alert: true,
+                        },
+                        state,
+                    );
                     return;
                 }
                 throw error;
@@ -1840,7 +2383,7 @@ export class TelegramBotService {
             const resolution = resolveViewClanSubscription(subscriptions, null);
 
             if (resolution.status === 'no_clans') {
-                await this.safeAnswerCallbackQuery(api, context.queryId);
+                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
                 if (this.activeSignal?.aborted) {
                     return;
                 }
@@ -1855,7 +2398,7 @@ export class TelegramBotService {
             }
 
             if (resolution.status === 'select_clan') {
-                await this.safeAnswerCallbackQuery(api, context.queryId);
+                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
                 if (this.activeSignal?.aborted) {
                     return;
                 }
@@ -1877,6 +2420,9 @@ export class TelegramBotService {
             try {
                 screen = this.renderViewScreen(callbackData.view, resolution.subscription, 'menu');
             } catch (error: unknown) {
+                if (isTransientSqliteError(error)) {
+                    throw error;
+                }
                 if (error instanceof DatabaseError) {
                     this.logger.error(
                         {
@@ -1888,16 +2434,21 @@ export class TelegramBotService {
                         },
                         'Failed to render SQLite view for menu callback',
                     );
-                    await this.safeAnswerCallbackQuery(api, context.queryId, {
-                        text: VIEW_LOAD_ERROR_TEXT,
-                        show_alert: true,
-                    });
+                    await this.safeAnswerCallbackQuery(
+                        api,
+                        context.queryId,
+                        {
+                            text: VIEW_LOAD_ERROR_TEXT,
+                            show_alert: true,
+                        },
+                        state,
+                    );
                     return;
                 }
                 throw error;
             }
 
-            await this.safeAnswerCallbackQuery(api, context.queryId);
+            await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
             if (this.activeSignal?.aborted) {
                 return;
             }
@@ -1919,6 +2470,9 @@ export class TelegramBotService {
                 callbackData.clanTag,
             );
         } catch (error: unknown) {
+            if (isTransientSqliteError(error)) {
+                throw error;
+            }
             if (error instanceof DatabaseError) {
                 this.logger.error(
                     {
@@ -1930,28 +2484,43 @@ export class TelegramBotService {
                     },
                     'Failed to load subscription for view clan callback',
                 );
-                await this.safeAnswerCallbackQuery(api, context.queryId, {
-                    text: VIEW_LOAD_ERROR_TEXT,
-                    show_alert: true,
-                });
+                await this.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    {
+                        text: VIEW_LOAD_ERROR_TEXT,
+                        show_alert: true,
+                    },
+                    state,
+                );
                 return;
             }
             throw error;
         }
 
         if (subscription === null) {
-            await this.safeAnswerCallbackQuery(api, context.queryId, {
-                text: formatViewClanNotSubscribedText(callbackData.clanTag),
-                show_alert: true,
-            });
+            await this.safeAnswerCallbackQuery(
+                api,
+                context.queryId,
+                {
+                    text: formatViewClanNotSubscribedText(callbackData.clanTag),
+                    show_alert: true,
+                },
+                state,
+            );
             return;
         }
 
         if (callbackData.kind === 'view:clan_reliability' && !subscription.categories.discipline) {
-            await this.safeAnswerCallbackQuery(api, context.queryId, {
-                text: CLAN_RELIABILITY_FORBIDDEN_TEXT,
-                show_alert: true,
-            });
+            await this.safeAnswerCallbackQuery(
+                api,
+                context.queryId,
+                {
+                    text: CLAN_RELIABILITY_FORBIDDEN_TEXT,
+                    show_alert: true,
+                },
+                state,
+            );
             return;
         }
 
@@ -1969,6 +2538,9 @@ export class TelegramBotService {
                 );
             }
         } catch (error: unknown) {
+            if (isTransientSqliteError(error)) {
+                throw error;
+            }
             if (error instanceof DatabaseError) {
                 this.logger.error(
                     {
@@ -1980,16 +2552,21 @@ export class TelegramBotService {
                     },
                     'Failed to render SQLite view for clan callback',
                 );
-                await this.safeAnswerCallbackQuery(api, context.queryId, {
-                    text: VIEW_LOAD_ERROR_TEXT,
-                    show_alert: true,
-                });
+                await this.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    {
+                        text: VIEW_LOAD_ERROR_TEXT,
+                        show_alert: true,
+                    },
+                    state,
+                );
                 return;
             }
             throw error;
         }
 
-        await this.safeAnswerCallbackQuery(api, context.queryId);
+        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
         if (this.activeSignal?.aborted) {
             return;
         }
@@ -2002,16 +2579,21 @@ export class TelegramBotService {
         );
     }
 
-    private async handleCallbackQuery(api: Context['api'], callbackQuery: unknown): Promise<void> {
+    private async handleCallbackQuery(
+        api: Context['api'],
+        callbackQuery: unknown,
+        state: UpdateExecutionState,
+    ): Promise<void> {
         const context = parseCallbackContext(callbackQuery);
         if (context === null) {
             this.logger.warn('Ignoring invalid callback query without required message context');
             return;
         }
+        state.callbackContext = context;
 
         const callbackData = parseKnownCallbackData(context.data);
         if (callbackData === null) {
-            await this.safeAnswerCallbackQuery(api, context.queryId);
+            await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
             this.logger.warn({ callbackData: context.data }, 'Ignoring invalid callback data');
             return;
         }
@@ -2022,7 +2604,12 @@ export class TelegramBotService {
             callbackData.kind === 'view:clan_roster' ||
             callbackData.kind === 'view:clan_reliability'
         ) {
-            await this.handleViewCallback(api, context, callbackData);
+            await this.handleViewCallback(api, context, callbackData, state);
+            return;
+        }
+
+        if (callbackData.kind === 'clans:list') {
+            await this.handleMyClansCallback(api, context, callbackData.page, state);
             return;
         }
 
@@ -2032,6 +2619,7 @@ export class TelegramBotService {
                 context,
                 callbackData.clanTag,
                 callbackData.page,
+                state,
             );
             return;
         }
@@ -2043,7 +2631,7 @@ export class TelegramBotService {
             callbackData.kind === 'clans:unlink_confirm' ||
             callbackData.kind === 'clans:unlink_cancel'
         ) {
-            await this.handleUnlinkCallback(api, context, callbackData);
+            await this.handleUnlinkCallback(api, context, callbackData, state);
             return;
         }
 
@@ -2056,11 +2644,11 @@ export class TelegramBotService {
             callbackData.kind === 'settings:tzall' ||
             callbackData.kind === 'settings:tzset'
         ) {
-            await this.handleSettingsCallback(api, context, callbackData);
+            await this.handleSettingsCallback(api, context, callbackData, state);
             return;
         }
 
-        await this.safeAnswerCallbackQuery(api, context.queryId);
+        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
 
         if (this.activeSignal?.aborted) {
             return;
@@ -2075,9 +2663,6 @@ export class TelegramBotService {
                 break;
             case 'clans:link':
                 await this.handleLinkInstructionsCallback(api, context);
-                break;
-            case 'clans:list':
-                await this.handleMyClansCallback(api, context, callbackData.page);
                 break;
             case 'guides:townhalls':
                 await this.handleTownHallListCallback(api, context);
@@ -2099,6 +2684,7 @@ export class TelegramBotService {
                     context,
                     callbackData.townHall,
                     callbackData.guideId,
+                    state,
                 );
                 break;
         }
@@ -2172,8 +2758,13 @@ export class TelegramBotService {
         api: Context['api'],
         context: CallbackContext,
         page = 1,
+        state?: UpdateExecutionState,
     ): Promise<void> {
         if (!isSupportedTelegramChatType(context.chatType)) {
+            await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+            if (this.activeSignal?.aborted) {
+                return;
+            }
             await this.editHtmlMessage(
                 api,
                 context.chatId,
@@ -2191,11 +2782,18 @@ export class TelegramBotService {
                 context.messageThreadId,
             );
         } catch (error: unknown) {
+            if (isTransientSqliteError(error)) {
+                throw error;
+            }
             if (error instanceof DatabaseError) {
                 this.logger.error(
                     { err: error, chatId: context.chatId },
                     'Failed to load linked clans for chat',
                 );
+                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                if (this.activeSignal?.aborted) {
+                    return;
+                }
                 await this.editHtmlMessage(
                     api,
                     context.chatId,
@@ -2206,6 +2804,11 @@ export class TelegramBotService {
                 return;
             }
             throw error;
+        }
+
+        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+        if (this.activeSignal?.aborted) {
+            return;
         }
 
         const pageSlice = paginateItems(summaries, page, CLANS_PAGE_SIZE);
@@ -2232,12 +2835,18 @@ export class TelegramBotService {
         context: CallbackContext,
         clanTag: string,
         page: number,
+        state: UpdateExecutionState,
     ): Promise<void> {
         if (!isSupportedTelegramChatType(context.chatType)) {
-            await this.safeAnswerCallbackQuery(api, context.queryId, {
-                text: 'Этот тип Telegram-чата пока не поддерживается.',
-                show_alert: true,
-            });
+            await this.safeAnswerCallbackQuery(
+                api,
+                context.queryId,
+                {
+                    text: 'Этот тип Telegram-чата пока не поддерживается.',
+                    show_alert: true,
+                },
+                state,
+            );
             return;
         }
 
@@ -2249,29 +2858,42 @@ export class TelegramBotService {
                 clanTag,
             );
         } catch (error: unknown) {
+            if (isTransientSqliteError(error)) {
+                throw error;
+            }
             if (error instanceof DatabaseError) {
                 this.logger.error(
                     { err: error, chatId: context.chatId, clanTag },
                     'Failed to load clan card',
                 );
-                await this.safeAnswerCallbackQuery(api, context.queryId, {
-                    text: CARD_LOAD_ERROR_TEXT,
-                    show_alert: true,
-                });
+                await this.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    {
+                        text: CARD_LOAD_ERROR_TEXT,
+                        show_alert: true,
+                    },
+                    state,
+                );
                 return;
             }
             throw error;
         }
 
         if (summary === null) {
-            await this.safeAnswerCallbackQuery(api, context.queryId, {
-                text: `Этот чат не привязан к клану ${clanTag}.`,
-                show_alert: true,
-            });
+            await this.safeAnswerCallbackQuery(
+                api,
+                context.queryId,
+                {
+                    text: `Этот чат не привязан к клану ${clanTag}.`,
+                    show_alert: true,
+                },
+                state,
+            );
             return;
         }
 
-        await this.safeAnswerCallbackQuery(api, context.queryId);
+        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
 
         if (this.activeSignal?.aborted) {
             return;
@@ -2290,6 +2912,7 @@ export class TelegramBotService {
         api: Context['api'],
         context: CallbackContext,
         page: number,
+        state: UpdateExecutionState,
     ): Promise<void> {
         let summaries: ClanSubscriptionSummary[];
         try {
@@ -2298,11 +2921,18 @@ export class TelegramBotService {
                 context.messageThreadId,
             );
         } catch (error: unknown) {
+            if (isTransientSqliteError(error)) {
+                throw error;
+            }
             if (error instanceof DatabaseError) {
                 this.logger.error(
                     { err: error, chatId: context.chatId },
                     'Failed to load clans for unlink menu',
                 );
+                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                if (this.activeSignal?.aborted) {
+                    return;
+                }
                 await this.editHtmlMessage(
                     api,
                     context.chatId,
@@ -2313,6 +2943,11 @@ export class TelegramBotService {
                 return;
             }
             throw error;
+        }
+
+        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+        if (this.activeSignal?.aborted) {
+            return;
         }
 
         const pageSlice = paginateItems(summaries, page, CLANS_PAGE_SIZE);
@@ -2337,10 +2972,33 @@ export class TelegramBotService {
         api: Context['api'],
         context: CallbackContext,
         callbackData: UnlinkCallbackData,
+        state: UpdateExecutionState,
     ): Promise<void> {
+        if (
+            callbackData.kind === 'clans:unlink_confirm' &&
+            state.unlinkCallbackCommitted !== undefined
+        ) {
+            await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+            if (this.activeSignal?.aborted) {
+                return;
+            }
+            await this.editHtmlMessage(
+                api,
+                context.chatId,
+                context.messageId,
+                formatUnlinkResultText(
+                    callbackData.clanTag,
+                    state.unlinkCallbackCommitted.clanName,
+                    state.unlinkCallbackCommitted.unlinked,
+                ),
+                makeStartMenuKeyboard(),
+            );
+            return;
+        }
+
         if (!isSupportedTelegramChatType(context.chatType)) {
             if (callbackData.kind === 'clans:unlink' && callbackData.clanTag === null) {
-                await this.safeAnswerCallbackQuery(api, context.queryId);
+                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
                 if (this.activeSignal?.aborted) {
                     return;
                 }
@@ -2353,10 +3011,15 @@ export class TelegramBotService {
                 );
                 return;
             }
-            await this.safeAnswerCallbackQuery(api, context.queryId, {
-                text: 'Этот тип Telegram-чата пока не поддерживается.',
-                show_alert: true,
-            });
+            await this.safeAnswerCallbackQuery(
+                api,
+                context.queryId,
+                {
+                    text: 'Этот тип Telegram-чата пока не поддерживается.',
+                    show_alert: true,
+                },
+                state,
+            );
             return;
         }
 
@@ -2372,14 +3035,22 @@ export class TelegramBotService {
             if (this.isCancelledError(error)) {
                 return;
             }
+            if (this.classifyTransientUpdateError(error) !== null) {
+                throw error;
+            }
             this.logger.error(
                 { err: error, chatId: context.chatId, kind: callbackData.kind },
                 'Failed to check permissions for unlink callback',
             );
-            await this.safeAnswerCallbackQuery(api, context.queryId, {
-                text: PERMISSION_CHECK_ERROR_TEXT,
-                show_alert: true,
-            });
+            await this.safeAnswerCallbackQuery(
+                api,
+                context.queryId,
+                {
+                    text: PERMISSION_CHECK_ERROR_TEXT,
+                    show_alert: true,
+                },
+                state,
+            );
             return;
         }
 
@@ -2388,10 +3059,15 @@ export class TelegramBotService {
         }
 
         if (!canManage) {
-            await this.safeAnswerCallbackQuery(api, context.queryId, {
-                text: context.chatType === 'private' ? ONLY_OWNER_TEXT : ONLY_ADMIN_TEXT,
-                show_alert: true,
-            });
+            await this.safeAnswerCallbackQuery(
+                api,
+                context.queryId,
+                {
+                    text: context.chatType === 'private' ? ONLY_OWNER_TEXT : ONLY_ADMIN_TEXT,
+                    show_alert: true,
+                },
+                state,
+            );
             return;
         }
 
@@ -2399,12 +3075,8 @@ export class TelegramBotService {
             callbackData.kind === 'clans:unlink_list' ||
             (callbackData.kind === 'clans:unlink' && callbackData.clanTag === null)
         ) {
-            await this.safeAnswerCallbackQuery(api, context.queryId);
-            if (this.activeSignal?.aborted) {
-                return;
-            }
             const page = callbackData.kind === 'clans:unlink_list' ? callbackData.page : 1;
-            await this.renderUnlinkList(api, context, page);
+            await this.renderUnlinkList(api, context, page, state);
             return;
         }
 
@@ -2425,29 +3097,42 @@ export class TelegramBotService {
                     clanTag,
                 );
             } catch (error: unknown) {
+                if (isTransientSqliteError(error)) {
+                    throw error;
+                }
                 if (error instanceof DatabaseError) {
                     this.logger.error(
                         { err: error, chatId: context.chatId, clanTag },
                         'Failed to load subscription for unlink confirmation',
                     );
-                    await this.safeAnswerCallbackQuery(api, context.queryId, {
-                        text: UNLINK_LOAD_ERROR_TEXT,
-                        show_alert: true,
-                    });
+                    await this.safeAnswerCallbackQuery(
+                        api,
+                        context.queryId,
+                        {
+                            text: UNLINK_LOAD_ERROR_TEXT,
+                            show_alert: true,
+                        },
+                        state,
+                    );
                     return;
                 }
                 throw error;
             }
 
             if (summary === null) {
-                await this.safeAnswerCallbackQuery(api, context.queryId, {
-                    text: `Этот чат не привязан к клану ${clanTag}.`,
-                    show_alert: true,
-                });
+                await this.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    {
+                        text: `Этот чат не привязан к клану ${clanTag}.`,
+                        show_alert: true,
+                    },
+                    state,
+                );
                 return;
             }
 
-            await this.safeAnswerCallbackQuery(api, context.queryId);
+            await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
             if (this.activeSignal?.aborted) {
                 return;
             }
@@ -2468,13 +3153,8 @@ export class TelegramBotService {
         }
 
         if (callbackData.kind === 'clans:unlink_cancel') {
-            await this.safeAnswerCallbackQuery(api, context.queryId);
-            if (this.activeSignal?.aborted) {
-                return;
-            }
-
             if (callbackData.source === 'unlink') {
-                await this.renderUnlinkList(api, context, callbackData.page);
+                await this.renderUnlinkList(api, context, callbackData.page, state);
                 return;
             }
 
@@ -2486,11 +3166,18 @@ export class TelegramBotService {
                     callbackData.clanTag,
                 );
             } catch (error: unknown) {
+                if (isTransientSqliteError(error)) {
+                    throw error;
+                }
                 if (error instanceof DatabaseError) {
                     this.logger.error(
                         { err: error, chatId: context.chatId, clanTag: callbackData.clanTag },
                         'Failed to reload clan card after unlink cancel',
                     );
+                    await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                    if (this.activeSignal?.aborted) {
+                        return;
+                    }
                     await this.editHtmlMessage(
                         api,
                         context.chatId,
@@ -2504,6 +3191,10 @@ export class TelegramBotService {
             }
 
             if (summary !== null) {
+                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                if (this.activeSignal?.aborted) {
+                    return;
+                }
                 await this.editHtmlMessage(
                     api,
                     context.chatId,
@@ -2514,12 +3205,7 @@ export class TelegramBotService {
                 return;
             }
 
-            await this.handleMyClansCallback(api, context, callbackData.page);
-            return;
-        }
-
-        await this.safeAnswerCallbackQuery(api, context.queryId);
-        if (this.activeSignal?.aborted) {
+            await this.handleMyClansCallback(api, context, callbackData.page, state);
             return;
         }
 
@@ -2532,11 +3218,18 @@ export class TelegramBotService {
                 clanTag,
             );
         } catch (error: unknown) {
+            if (isTransientSqliteError(error)) {
+                throw error;
+            }
             if (error instanceof DatabaseError) {
                 this.logger.error(
                     { err: error, chatId: context.chatId, clanTag },
                     'Failed to unlink clan via callback',
                 );
+                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                if (this.activeSignal?.aborted) {
+                    return;
+                }
                 await this.editHtmlMessage(
                     api,
                     context.chatId,
@@ -2547,6 +3240,12 @@ export class TelegramBotService {
                 return;
             }
             throw error;
+        }
+
+        state.unlinkCallbackCommitted = result;
+        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+        if (this.activeSignal?.aborted) {
+            return;
         }
 
         await this.editHtmlMessage(
@@ -2746,104 +3445,147 @@ export class TelegramBotService {
         api: Context['api'],
         context: CallbackContext,
         callbackData: SettingsCallbackData,
+        state: UpdateExecutionState,
     ): Promise<void> {
-        if (!isSupportedTelegramChatType(context.chatType)) {
-            await this.safeAnswerCallbackQuery(api, context.queryId, {
-                text: 'Этот тип Telegram-чата пока не поддерживается.',
-                show_alert: true,
-            });
-            return;
-        }
-
-        let canManage: boolean;
-        try {
-            canManage = await this.canManageCurrentChat(
-                api,
-                context.chatId,
-                context.userId,
-                context.chatType,
-            );
-        } catch (error: unknown) {
-            if (this.isCancelledError(error)) {
-                return;
-            }
-            this.logger.error(
-                { err: error, chatId: context.chatId, kind: callbackData.kind },
-                'Failed to check permissions for settings callback',
-            );
-            await this.safeAnswerCallbackQuery(api, context.queryId, {
-                text: PERMISSION_CHECK_ERROR_TEXT,
-                show_alert: true,
-            });
-            return;
-        }
-
-        if (this.activeSignal?.aborted) {
-            return;
-        }
-
-        if (!canManage) {
-            await this.safeAnswerCallbackQuery(api, context.queryId, {
-                text:
-                    context.chatType === 'private'
-                        ? SETTINGS_ONLY_OWNER_TEXT
-                        : SETTINGS_ONLY_ADMIN_TEXT,
-                show_alert: true,
-            });
-            return;
-        }
-
         let outcome: SettingsActionOutcome;
-        try {
-            outcome = this.applySettingsCallbackAction(
-                context.chatId,
-                context.messageThreadId,
-                callbackData,
-            );
-        } catch (error: unknown) {
-            if (error instanceof DatabaseError) {
-                this.logger.error(
+        if (state.settingsCallbackCommitted !== undefined) {
+            outcome = state.settingsCallbackCommitted;
+        } else {
+            if (!isSupportedTelegramChatType(context.chatType)) {
+                await this.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
                     {
-                        err: error,
-                        chatId: context.chatId,
-                        messageThreadId: context.messageThreadId,
-                        clanTag: callbackData.clanTag,
-                        kind: callbackData.kind,
+                        text: 'Этот тип Telegram-чата пока не поддерживается.',
+                        show_alert: true,
                     },
-                    'Failed to process subscription settings callback',
+                    state,
                 );
-                const isReadOnlySettingsAction =
-                    callbackData.kind === 'settings:open' ||
-                    callbackData.kind === 'settings:tz' ||
-                    callbackData.kind === 'settings:tzall';
-                await this.safeAnswerCallbackQuery(api, context.queryId, {
-                    text: isReadOnlySettingsAction
-                        ? SETTINGS_LOAD_ERROR_TEXT
-                        : SETTINGS_UPDATE_ERROR_TEXT,
-                    show_alert: true,
-                });
                 return;
             }
-            throw error;
+
+            let canManage: boolean;
+            try {
+                canManage = await this.canManageCurrentChat(
+                    api,
+                    context.chatId,
+                    context.userId,
+                    context.chatType,
+                );
+            } catch (error: unknown) {
+                if (this.isCancelledError(error)) {
+                    return;
+                }
+                if (this.classifyTransientUpdateError(error) !== null) {
+                    throw error;
+                }
+                this.logger.error(
+                    { err: error, chatId: context.chatId, kind: callbackData.kind },
+                    'Failed to check permissions for settings callback',
+                );
+                await this.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    {
+                        text: PERMISSION_CHECK_ERROR_TEXT,
+                        show_alert: true,
+                    },
+                    state,
+                );
+                return;
+            }
+
+            if (this.activeSignal?.aborted) {
+                return;
+            }
+
+            if (!canManage) {
+                await this.safeAnswerCallbackQuery(
+                    api,
+                    context.queryId,
+                    {
+                        text:
+                            context.chatType === 'private'
+                                ? SETTINGS_ONLY_OWNER_TEXT
+                                : SETTINGS_ONLY_ADMIN_TEXT,
+                        show_alert: true,
+                    },
+                    state,
+                );
+                return;
+            }
+
+            try {
+                outcome = this.applySettingsCallbackAction(
+                    context.chatId,
+                    context.messageThreadId,
+                    callbackData,
+                );
+            } catch (error: unknown) {
+                if (isTransientSqliteError(error)) {
+                    throw error;
+                }
+                if (error instanceof DatabaseError) {
+                    this.logger.error(
+                        {
+                            err: error,
+                            chatId: context.chatId,
+                            messageThreadId: context.messageThreadId,
+                            clanTag: callbackData.clanTag,
+                            kind: callbackData.kind,
+                        },
+                        'Failed to process subscription settings callback',
+                    );
+                    const isReadOnlySettingsAction =
+                        callbackData.kind === 'settings:open' ||
+                        callbackData.kind === 'settings:tz' ||
+                        callbackData.kind === 'settings:tzall';
+                    await this.safeAnswerCallbackQuery(
+                        api,
+                        context.queryId,
+                        {
+                            text: isReadOnlySettingsAction
+                                ? SETTINGS_LOAD_ERROR_TEXT
+                                : SETTINGS_UPDATE_ERROR_TEXT,
+                            show_alert: true,
+                        },
+                        state,
+                    );
+                    return;
+                }
+                throw error;
+            }
+
+            state.settingsCallbackCommitted = outcome;
         }
 
         if (outcome.status === 'not_found') {
-            await this.safeAnswerCallbackQuery(api, context.queryId, {
-                text: `Этот чат не привязан к клану ${callbackData.clanTag}.`,
-                show_alert: true,
-            });
+            await this.safeAnswerCallbackQuery(
+                api,
+                context.queryId,
+                {
+                    text: `Этот чат не привязан к клану ${callbackData.clanTag}.`,
+                    show_alert: true,
+                },
+                state,
+            );
             return;
         }
 
         if (outcome.status === 'last_category') {
-            await this.safeAnswerCallbackQuery(api, context.queryId, {
-                text: LAST_CATEGORY_ALERT_TEXT,
-                show_alert: true,
-            });
+            await this.safeAnswerCallbackQuery(
+                api,
+                context.queryId,
+                {
+                    text: LAST_CATEGORY_ALERT_TEXT,
+                    show_alert: true,
+                },
+                state,
+            );
             return;
         }
 
-        await this.safeAnswerCallbackQuery(api, context.queryId);
+        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
 
         if (this.activeSignal?.aborted) {
             return;
@@ -2918,6 +3660,7 @@ export class TelegramBotService {
         context: CallbackContext,
         townHall: number,
         guideId: string,
+        state: UpdateExecutionState,
     ): Promise<void> {
         const guide = this.attackGuideCatalog.findById(guideId, townHall);
         if (guide === null) {
@@ -2928,12 +3671,15 @@ export class TelegramBotService {
             return;
         }
 
-        await this.sendHtmlMessage(
-            api,
-            context.chatId,
-            `${escapeHtml(guide.title)}\n${escapeHtml(guide.youtubeUrl)}`,
-            context.messageThreadId,
-        );
+        if (!state.videoGuideFirstMessageSent) {
+            await this.sendHtmlMessage(
+                api,
+                context.chatId,
+                `${escapeHtml(guide.title)}\n${escapeHtml(guide.youtubeUrl)}`,
+                context.messageThreadId,
+            );
+            state.videoGuideFirstMessageSent = true;
+        }
 
         await this.sendHtmlMessage(
             api,
