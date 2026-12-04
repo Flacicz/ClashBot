@@ -72,8 +72,8 @@ ClashBot — автономный сервис мониторинга клано
 | Ключ JSON | Поле `AppConfig` | Тип | Значение по умолчанию | Назначение |
 | --- | --- | --- | --- | --- |
 | `api.use_tunnel` | `useTunnel` | `boolean` | `false` | Использовать `tunnel_base_url` вместо `base_url` |
-| `api.tunnel_base_url` | `tunnelBaseUrl` | `string` | `'https://localhost:8080/v1'` | URL локального SSH-туннеля (обязательно непустой при `use_tunnel: true`) |
-| `api.base_url` | `baseUrl` | `string` | `'https://api.clashofclans.com/v1/'` | Прямой базовый URL Clash of Clans API (непустой) |
+| `api.tunnel_base_url` | `tunnelBaseUrl` | `string` | `'https://localhost:8080/v1'` | URL локального SSH-туннеля (при `use_tunnel: true` — валидный `https://`-URL с loopback-хостом `localhost`, `127.0.0.1`, `::1`, `[::1]`) |
+| `api.base_url` | `baseUrl` | `string` | `'https://api.clashofclans.com/v1/'` | Прямой базовый URL Clash of Clans API (валидный `https://`-URL) |
 | `database.path` | `databasePath` | `string` | `'data/database.sqlite'` | Путь к файлу SQLite (непустой) |
 | `database.migrations_path` | `migrationPath` | `string` | `'migrations'` | Каталог `.sql`-миграций (непустой) |
 | `telegram.attack_guides_path` | `attackGuidesPath` | `string` | `'resources/telegram/attack_guides.json'` | Путь к JSON-каталогу видео-гайдов (непустой) |
@@ -106,7 +106,7 @@ ClashBot — автономный сервис мониторинга клано
 `CocApiClient` (`src/api/cocApiClient.ts`) использует `undici` (`fetch` + `Agent`) с таймаутом `DEFAULT_COC_API_TIMEOUT_MS = 20_000` (20 секунд) на запрос и двойным связыванием `AbortSignal` (общего сигнала остановки и сигнала вызова).
 
 - **Заголовки**: `Authorization: Bearer <SUPERCELL_TOKEN>`, `Accept: Application/json`.
-- **TLS и туннель**: при `useTunnel: false` используется стандартный `Agent` с проверкой TLS; при `useTunnel: true` создаётся изолированный `Agent({ connect: { rejectUnauthorized: false } })` только для клиента туннеля.
+- **TLS и туннель**: конструктор `CocApiClient` (как и `loadConfig`) валидирует активный базовый URL и выбрасывает `ConfigError` при `http://`, невалидном URL, URL с учётными данными или non-loopback адресе в режиме туннеля. При `useTunnel: false` требуется `https://`-URL и используется стандартный `Agent` с проверкой TLS; при `useTunnel: true` требуется `https://`-URL с loopback-хостом (`localhost`, `127.0.0.1`, `::1`, `[::1]`) и создаётся изолированный `Agent({ connect: { rejectUnauthorized: false } })` только для клиента туннеля.
 - **Теги и URL**: `encodeClanTag` гарантирует префикс `#` и URL-кодирование; `buildEndpointUrl` нормализует слэши на стыке `baseUrl` и пути.
 
 Используемые endpoint'ы (`ClashOfClansApi`):

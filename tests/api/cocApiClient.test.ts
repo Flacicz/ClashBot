@@ -88,10 +88,132 @@ describe('CoC API helpers', () => {
             () =>
                 new CocApiClient({
                     token: 'tok',
-                    baseUrl: 'http://127.0.0.1:8080',
+                    baseUrl: 'https://api.clashofclans.com/v1/',
                     timeoutMs: 0,
                 }),
         ).toThrow(RangeError);
+    });
+
+    it('accepts valid https:// baseUrl and rejects http://, malformed, or credential-bearing baseUrl', async () => {
+        const validBaseUrls = [
+            'https://api.clashofclans.com/v1/',
+            'https://api.clashofclans.com/v1',
+            'HTTPS://API.CLASHOFCLANS.COM/v1',
+            'https://127.0.0.1:8443/v1',
+            'https://[::1]:8443/v1',
+        ];
+
+        for (const baseUrl of validBaseUrls) {
+            const client = new CocApiClient({
+                token: 'tok',
+                baseUrl,
+                useTunnel: false,
+            });
+            expect(client.baseUrl).toBe(baseUrl);
+            expect(client.isTunnel).toBe(false);
+            await client.close();
+        }
+
+        const invalidBaseUrls = [
+            '',
+            '   ',
+            'http://api.clashofclans.com/v1',
+            'http://127.0.0.1:8080/v1',
+            'http://localhost:8080/v1',
+            'ftp://api.clashofclans.com/v1',
+            'not-a-url',
+            'api.clashofclans.com/v1',
+            'https://',
+            ' https://api.clashofclans.com/v1',
+            'https://api.clashofclans.com/v1 ',
+            'https://user:pass@api.clashofclans.com/v1',
+        ];
+
+        for (const baseUrl of invalidBaseUrls) {
+            let caught: unknown;
+            try {
+                new CocApiClient({
+                    token: 'tok',
+                    baseUrl,
+                    useTunnel: false,
+                });
+            } catch (error: unknown) {
+                caught = error;
+            }
+
+            expect(
+                caught,
+                `Expected ConfigError for baseUrl=${JSON.stringify(baseUrl)}`,
+            ).toBeInstanceOf(ConfigError);
+            expect((caught as ConfigError).message).toContain('baseUrl');
+        }
+    });
+
+    it('restricts useTunnel: true to valid https:// loopback URLs in CocApiClient constructor', async () => {
+        const validTunnelUrls = [
+            'https://localhost:8080/v1',
+            'https://LOCALHOST:8080/v1',
+            'https://localhost/v1',
+            'https://127.0.0.1:8080/v1',
+            'https://[::1]:8080/v1',
+            'https://[::1]/v1',
+        ];
+
+        for (const tunnelBaseUrl of validTunnelUrls) {
+            const client = createCocApiClientFromConfig({
+                supercellToken: 'tok',
+                baseUrl: 'https://api.clashofclans.com/v1/',
+                useTunnel: true,
+                tunnelBaseUrl,
+            });
+            expect(client.isTunnel).toBe(true);
+            expect(client.baseUrl).toBe(tunnelBaseUrl);
+            await client.close();
+        }
+
+        const invalidTunnelUrls = [
+            '',
+            '   ',
+            'not-a-url',
+            'localhost:8080/v1',
+            'https://::1:8080/v1',
+            'http://localhost:8080/v1',
+            'http://127.0.0.1:8080/v1',
+            'http://[::1]:8080/v1',
+            'ftp://localhost:8080/v1',
+            'https://localhost:8080/v1 ',
+            'https://api.clashofclans.com/v1',
+            'https://evil.example.com:8080/v1',
+            'https://host.docker.internal:8080/v1',
+            'https://0.0.0.0:8080/v1',
+            'https://192.168.1.10:8080/v1',
+            'https://127.0.0.2:8080/v1',
+            'https://localhost.evil.com:8080/v1',
+            'https://localhost@evil.com:8080/v1',
+            'https://user:pass@localhost:8080/v1',
+            'https://[::ffff:127.0.0.1]:8080/v1',
+            'https://[::]:8080/v1',
+        ];
+
+        for (const tunnelBaseUrl of invalidTunnelUrls) {
+            let caught: unknown;
+            try {
+                new CocApiClient({
+                    token: 'tok',
+                    baseUrl: 'https://api.clashofclans.com/v1/',
+                    useTunnel: true,
+                    tunnelBaseUrl,
+                });
+            } catch (error: unknown) {
+                caught = error;
+            }
+
+            expect(
+                caught,
+                `Expected ConfigError for tunnelBaseUrl=${JSON.stringify(tunnelBaseUrl)}`,
+            ).toBeInstanceOf(ConfigError);
+            expect((caught as ConfigError).message).toContain('tunnelBaseUrl');
+        }
     });
 
     it('parses Retry-After headers in seconds and HTTP-date formats', () => {
@@ -106,7 +228,7 @@ describe('CoC API helpers', () => {
     });
 });
 
-describe('CocApiClient integration with loopback HTTP/HTTPS server', () => {
+describe('CocApiClient integration with loopback HTTPS server', () => {
     const servers: LoopbackServer[] = [];
     const clients: CocApiClient[] = [];
 
@@ -137,177 +259,183 @@ describe('CocApiClient integration with loopback HTTP/HTTPS server', () => {
 
     it('supports all 5 CoC API endpoints with required headers and parses domain models', async () => {
         const server = trackServer(
-            await startLoopbackServer((_req, res, recorded) => {
-                switch (recorded.url) {
-                    case '/clans/%232PPLQ':
-                        jsonResponse(res, 200, {
-                            tag: '#2PPLQ',
-                            name: 'Clash Clan',
-                            description: 'Hello',
-                            location: { id: 32000006, name: 'Russia' },
-                            chatLanguage: { id: 7, name: 'Russian' },
-                            isFamilyFriendly: false,
-                            members: 1,
-                            clanLevel: 15,
-                            memberList: [
-                                {
-                                    tag: '#PLAYER1',
-                                    name: 'Leader',
-                                    role: 'leader',
-                                    townHallLevel: 16,
-                                    expLevel: 220,
-                                    clanRank: 1,
-                                    trophies: 5000,
-                                },
-                            ],
-                        });
-                        return;
-
-                    case '/clans/%232PPLQ/currentwar':
-                        jsonResponse(res, 200, {
-                            state: 'inWar',
-                            teamSize: 10,
-                            attacksPerMember: 2,
-                            preparationStartTime: '20260820T080000.000Z',
-                            startTime: '20260821T080000.000Z',
-                            endTime: '20260822T080000.000Z',
-                            clan: {
+            await startLoopbackServer(
+                (_req, res, recorded) => {
+                    switch (recorded.url) {
+                        case '/clans/%232PPLQ':
+                            jsonResponse(res, 200, {
                                 tag: '#2PPLQ',
                                 name: 'Clash Clan',
+                                description: 'Hello',
+                                location: { id: 32000006, name: 'Russia' },
+                                chatLanguage: { id: 7, name: 'Russian' },
+                                isFamilyFriendly: false,
+                                members: 1,
                                 clanLevel: 15,
-                                attacks: 1,
-                                stars: 3,
-                                destructionPercentage: 10.0,
-                                members: [
+                                memberList: [
                                     {
                                         tag: '#PLAYER1',
                                         name: 'Leader',
-                                        townhallLevel: 16,
-                                        mapPosition: 1,
-                                        attacks: [
+                                        role: 'leader',
+                                        townHallLevel: 16,
+                                        expLevel: 220,
+                                        clanRank: 1,
+                                        trophies: 5000,
+                                    },
+                                ],
+                            });
+                            return;
+
+                        case '/clans/%232PPLQ/currentwar':
+                            jsonResponse(res, 200, {
+                                state: 'inWar',
+                                teamSize: 10,
+                                attacksPerMember: 2,
+                                preparationStartTime: '20260820T080000.000Z',
+                                startTime: '20260821T080000.000Z',
+                                endTime: '20260822T080000.000Z',
+                                clan: {
+                                    tag: '#2PPLQ',
+                                    name: 'Clash Clan',
+                                    clanLevel: 15,
+                                    attacks: 1,
+                                    stars: 3,
+                                    destructionPercentage: 10.0,
+                                    members: [
+                                        {
+                                            tag: '#PLAYER1',
+                                            name: 'Leader',
+                                            townhallLevel: 16,
+                                            mapPosition: 1,
+                                            attacks: [
+                                                {
+                                                    defenderTag: '#ENEMY1',
+                                                    stars: 3,
+                                                    destructionPercentage: 100,
+                                                    order: 1,
+                                                    duration: 110,
+                                                },
+                                            ],
+                                        },
+                                    ],
+                                },
+                                opponent: {
+                                    tag: '#ENEMY',
+                                    name: 'Enemy Clan',
+                                    clanLevel: 14,
+                                    attacks: 0,
+                                    stars: 0,
+                                    destructionPercentage: 0,
+                                    members: [
+                                        {
+                                            tag: '#ENEMY1',
+                                            name: 'Enemy Leader',
+                                            townhallLevel: 16,
+                                            mapPosition: 1,
+                                        },
+                                    ],
+                                },
+                            });
+                            return;
+
+                        case '/clans/%232PPLQ/capitalraidseasons?limit=1':
+                            jsonResponse(res, 200, {
+                                items: [
+                                    {
+                                        state: 'ongoing',
+                                        startTime: '20260821T070000.000Z',
+                                        endTime: '20260824T070000.000Z',
+                                        capitalTotalLoot: 120000,
+                                        raidsCompleted: 3,
+                                        totalAttacks: 30,
+                                        enemyDistrictsDestroyed: 9,
+                                        offensiveReward: 900,
+                                        defensiveReward: 300,
+                                        members: [
                                             {
-                                                defenderTag: '#ENEMY1',
-                                                stars: 3,
-                                                destructionPercentage: 100,
-                                                order: 1,
-                                                duration: 110,
+                                                tag: '#PLAYER1',
+                                                attacks: 6,
+                                                bonusAttackLimit: 1,
+                                                capitalResourcesLooted: 24000,
                                             },
                                         ],
                                     },
                                 ],
-                            },
-                            opponent: {
-                                tag: '#ENEMY',
-                                name: 'Enemy Clan',
-                                clanLevel: 14,
-                                attacks: 0,
-                                stars: 0,
-                                destructionPercentage: 0,
-                                members: [
+                            });
+                            return;
+
+                        case '/clans/%232PPLQ/currentwar/leaguegroup':
+                            jsonResponse(res, 200, {
+                                state: 'inWar',
+                                season: '2026-08',
+                                clans: [
                                     {
-                                        tag: '#ENEMY1',
-                                        name: 'Enemy Leader',
-                                        townhallLevel: 16,
-                                        mapPosition: 1,
+                                        tag: '#2PPLQ',
+                                        members: [
+                                            { tag: '#PLAYER1', name: 'Leader', townHallLevel: 16 },
+                                        ],
                                     },
                                 ],
-                            },
-                        });
-                        return;
+                                rounds: [
+                                    { warTags: ['#WAR_OTHER', '#WAR_OURS'] },
+                                    { warTags: ['#0', '#0'] },
+                                ],
+                            });
+                            return;
 
-                    case '/clans/%232PPLQ/capitalraidseasons?limit=1':
-                        jsonResponse(res, 200, {
-                            items: [
-                                {
-                                    state: 'ongoing',
-                                    startTime: '20260821T070000.000Z',
-                                    endTime: '20260824T070000.000Z',
-                                    capitalTotalLoot: 120000,
-                                    raidsCompleted: 3,
-                                    totalAttacks: 30,
-                                    enemyDistrictsDestroyed: 9,
-                                    offensiveReward: 900,
-                                    defensiveReward: 300,
-                                    members: [
-                                        {
-                                            tag: '#PLAYER1',
-                                            attacks: 6,
-                                            bonusAttackLimit: 1,
-                                            capitalResourcesLooted: 24000,
-                                        },
-                                    ],
+                        case '/clanwarleagues/wars/%23WAR_OTHER':
+                            jsonResponse(res, 200, {
+                                state: 'inWar',
+                                teamSize: 15,
+                                preparationStartTime: '20260801T000000.000Z',
+                                clan: { tag: '#OTHER1', name: 'Other 1', members: [] },
+                                opponent: { tag: '#OTHER2', name: 'Other 2', members: [] },
+                            });
+                            return;
+
+                        case '/clanwarleagues/wars/%23WAR_OURS':
+                            jsonResponse(res, 200, {
+                                state: 'warEnded',
+                                teamSize: 15,
+                                preparationStartTime: '20260801T000000.000Z',
+                                startTime: '20260802T000000.000Z',
+                                endTime: '20260803T000000.000Z',
+                                clan: {
+                                    tag: '#RIVAL',
+                                    name: 'Rival',
+                                    clanLevel: 12,
+                                    attacks: 12,
+                                    stars: 25,
+                                    destructionPercentage: 70.5,
+                                    members: [],
                                 },
-                            ],
-                        });
-                        return;
-
-                    case '/clans/%232PPLQ/currentwar/leaguegroup':
-                        jsonResponse(res, 200, {
-                            state: 'inWar',
-                            season: '2026-08',
-                            clans: [
-                                {
+                                opponent: {
                                     tag: '#2PPLQ',
-                                    members: [
-                                        { tag: '#PLAYER1', name: 'Leader', townHallLevel: 16 },
-                                    ],
+                                    name: 'Clash Clan',
+                                    clanLevel: 15,
+                                    attacks: 15,
+                                    stars: 40,
+                                    destructionPercentage: 95.0,
+                                    members: [],
                                 },
-                            ],
-                            rounds: [
-                                { warTags: ['#WAR_OTHER', '#WAR_OURS'] },
-                                { warTags: ['#0', '#0'] },
-                            ],
-                        });
-                        return;
+                            });
+                            return;
 
-                    case '/clanwarleagues/wars/%23WAR_OTHER':
-                        jsonResponse(res, 200, {
-                            state: 'inWar',
-                            teamSize: 15,
-                            preparationStartTime: '20260801T000000.000Z',
-                            clan: { tag: '#OTHER1', name: 'Other 1', members: [] },
-                            opponent: { tag: '#OTHER2', name: 'Other 2', members: [] },
-                        });
-                        return;
-
-                    case '/clanwarleagues/wars/%23WAR_OURS':
-                        jsonResponse(res, 200, {
-                            state: 'warEnded',
-                            teamSize: 15,
-                            preparationStartTime: '20260801T000000.000Z',
-                            startTime: '20260802T000000.000Z',
-                            endTime: '20260803T000000.000Z',
-                            clan: {
-                                tag: '#RIVAL',
-                                name: 'Rival',
-                                clanLevel: 12,
-                                attacks: 12,
-                                stars: 25,
-                                destructionPercentage: 70.5,
-                                members: [],
-                            },
-                            opponent: {
-                                tag: '#2PPLQ',
-                                name: 'Clash Clan',
-                                clanLevel: 15,
-                                attacks: 15,
-                                stars: 40,
-                                destructionPercentage: 95.0,
-                                members: [],
-                            },
-                        });
-                        return;
-
-                    default:
-                        jsonResponse(res, 404, { reason: 'notFound' });
-                }
-            }),
+                        default:
+                            jsonResponse(res, 404, { reason: 'notFound' });
+                    }
+                },
+                { tls: true },
+            ),
         );
 
         const client = trackClient(
             new CocApiClient({
                 token: 'secret-supercell-token',
                 baseUrl: `${server.baseUrl}/`,
+                ...(server.trustedDispatcher !== undefined
+                    ? { dispatcher: server.trustedDispatcher }
+                    : {}),
             }),
         );
 
@@ -421,9 +549,12 @@ describe('CocApiClient integration with loopback HTTP/HTTPS server', () => {
 
     it('classifies request timeout as retryable CocApiError(timeout), not AbortError', async () => {
         const server = trackServer(
-            await startLoopbackServer((_req, _res) => {
-                // Intentionally hang until client times out
-            }),
+            await startLoopbackServer(
+                (_req, _res) => {
+                    // Intentionally hang until client times out
+                },
+                { tls: true },
+            ),
         );
 
         const client = trackClient(
@@ -431,6 +562,9 @@ describe('CocApiClient integration with loopback HTTP/HTTPS server', () => {
                 token: 'tok',
                 baseUrl: server.baseUrl,
                 timeoutMs: 120,
+                ...(server.trustedDispatcher !== undefined
+                    ? { dispatcher: server.trustedDispatcher }
+                    : {}),
             }),
         );
 
@@ -457,10 +591,13 @@ describe('CocApiClient integration with loopback HTTP/HTTPS server', () => {
         });
 
         const server = trackServer(
-            await startLoopbackServer((_req, _res) => {
-                onServerReceived?.();
-                // Keep request open until aborted
-            }),
+            await startLoopbackServer(
+                (_req, _res) => {
+                    onServerReceived?.();
+                    // Keep request open until aborted
+                },
+                { tls: true },
+            ),
         );
 
         // 1. Pre-aborted request signal sends no HTTP request
@@ -472,6 +609,9 @@ describe('CocApiClient integration with loopback HTTP/HTTPS server', () => {
                 token: 'tok',
                 baseUrl: server.baseUrl,
                 timeoutMs: 10_000,
+                ...(server.trustedDispatcher !== undefined
+                    ? { dispatcher: server.trustedDispatcher }
+                    : {}),
             }),
         );
 
@@ -511,6 +651,9 @@ describe('CocApiClient integration with loopback HTTP/HTTPS server', () => {
                 token: 'tok',
                 baseUrl: server.baseUrl,
                 signal: clientAbort.signal,
+                ...(server.trustedDispatcher !== undefined
+                    ? { dispatcher: server.trustedDispatcher }
+                    : {}),
             }),
         );
         clientAbort.abort();
@@ -519,42 +662,48 @@ describe('CocApiClient integration with loopback HTTP/HTTPS server', () => {
 
     it('classifies HTTP 403, 404, 429 (with Retry-After), 500, and unexpected statuses consistently', async () => {
         const server = trackServer(
-            await startLoopbackServer((_req, res, recorded) => {
-                switch (recorded.url) {
-                    case '/clans/%23403/currentwar':
-                        jsonResponse(res, 403, { reason: 'accessDenied' });
-                        return;
-                    case '/clans/%23404/currentwar':
-                    case '/clans/%23404':
-                    case '/clans/%23404/capitalraidseasons?limit=1':
-                    case '/clans/%23404/currentwar/leaguegroup':
-                    case '/clanwarleagues/wars/%23404':
-                        jsonResponse(res, 404, { reason: 'notFound' });
-                        return;
-                    case '/clans/%23429':
-                        jsonResponse(
-                            res,
-                            429,
-                            { reason: 'requestThrottled' },
-                            { 'Retry-After': '15' },
-                        );
-                        return;
-                    case '/clans/%23500':
-                        jsonResponse(res, 500, { reason: 'unknownException' });
-                        return;
-                    case '/clans/%23400':
-                        jsonResponse(res, 400, { reason: 'badRequest' });
-                        return;
-                    default:
-                        jsonResponse(res, 503, { reason: 'inMaintenance' });
-                }
-            }),
+            await startLoopbackServer(
+                (_req, res, recorded) => {
+                    switch (recorded.url) {
+                        case '/clans/%23403/currentwar':
+                            jsonResponse(res, 403, { reason: 'accessDenied' });
+                            return;
+                        case '/clans/%23404/currentwar':
+                        case '/clans/%23404':
+                        case '/clans/%23404/capitalraidseasons?limit=1':
+                        case '/clans/%23404/currentwar/leaguegroup':
+                        case '/clanwarleagues/wars/%23404':
+                            jsonResponse(res, 404, { reason: 'notFound' });
+                            return;
+                        case '/clans/%23429':
+                            jsonResponse(
+                                res,
+                                429,
+                                { reason: 'requestThrottled' },
+                                { 'Retry-After': '15' },
+                            );
+                            return;
+                        case '/clans/%23500':
+                            jsonResponse(res, 500, { reason: 'unknownException' });
+                            return;
+                        case '/clans/%23400':
+                            jsonResponse(res, 400, { reason: 'badRequest' });
+                            return;
+                        default:
+                            jsonResponse(res, 503, { reason: 'inMaintenance' });
+                    }
+                },
+                { tls: true },
+            ),
         );
 
         const client = trackClient(
             new CocApiClient({
                 token: 'secret-token-should-not-leak',
                 baseUrl: server.baseUrl,
+                ...(server.trustedDispatcher !== undefined
+                    ? { dispatcher: server.trustedDispatcher }
+                    : {}),
             }),
         );
 
@@ -615,21 +764,27 @@ describe('CocApiClient integration with loopback HTTP/HTTPS server', () => {
 
     it('classifies broken JSON as invalid_json and schema mismatch as invalid_schema', async () => {
         const server = trackServer(
-            await startLoopbackServer((_req, res, recorded) => {
-                if (recorded.url === '/clans/%23BADJSON') {
-                    res.statusCode = 200;
-                    res.setHeader('Content-Type', 'application/json');
-                    res.end('{not valid json');
-                    return;
-                }
-                jsonResponse(res, 200, { tag: '#BADSCHEMA' }); // missing memberList
-            }),
+            await startLoopbackServer(
+                (_req, res, recorded) => {
+                    if (recorded.url === '/clans/%23BADJSON') {
+                        res.statusCode = 200;
+                        res.setHeader('Content-Type', 'application/json');
+                        res.end('{not valid json');
+                        return;
+                    }
+                    jsonResponse(res, 200, { tag: '#BADSCHEMA' }); // missing memberList
+                },
+                { tls: true },
+            ),
         );
 
         const client = trackClient(
             new CocApiClient({
                 token: 'tok',
                 baseUrl: server.baseUrl,
+                ...(server.trustedDispatcher !== undefined
+                    ? { dispatcher: server.trustedDispatcher }
+                    : {}),
             }),
         );
 
@@ -647,24 +802,30 @@ describe('CocApiClient integration with loopback HTTP/HTTPS server', () => {
     it('supports repeated requests and recovers cleanly after transient 500 errors', async () => {
         let attempts = 0;
         const server = trackServer(
-            await startLoopbackServer((_req, res) => {
-                attempts += 1;
-                if (attempts === 1) {
-                    jsonResponse(res, 500, { reason: 'temporaryFailure' });
-                    return;
-                }
-                jsonResponse(res, 200, {
-                    tag: '#RETRY',
-                    name: `Attempt ${String(attempts)}`,
-                    memberList: [],
-                });
-            }),
+            await startLoopbackServer(
+                (_req, res) => {
+                    attempts += 1;
+                    if (attempts === 1) {
+                        jsonResponse(res, 500, { reason: 'temporaryFailure' });
+                        return;
+                    }
+                    jsonResponse(res, 200, {
+                        tag: '#RETRY',
+                        name: `Attempt ${String(attempts)}`,
+                        memberList: [],
+                    });
+                },
+                { tls: true },
+            ),
         );
 
         const client = trackClient(
             new CocApiClient({
                 token: 'tok',
                 baseUrl: server.baseUrl,
+                ...(server.trustedDispatcher !== undefined
+                    ? { dispatcher: server.trustedDispatcher }
+                    : {}),
             }),
         );
 
@@ -683,42 +844,48 @@ describe('CocApiClient integration with loopback HTTP/HTTPS server', () => {
     it('skips 404 CWL war tags and aborts mid-CWL rounds loop cleanly', async () => {
         const abortController = new AbortController();
         const server = trackServer(
-            await startLoopbackServer((_req, res, recorded) => {
-                switch (recorded.url) {
-                    case '/clans/%23CWL/currentwar/leaguegroup':
-                        jsonResponse(res, 200, {
-                            state: 'inWar',
-                            season: '2026-08',
-                            clans: [],
-                            rounds: [
-                                { warTags: ['#MISSING_WAR', '#FOUND_WAR'] },
-                                { warTags: ['#SHOULD_NOT_FETCH'] },
-                            ],
-                        });
-                        return;
-                    case '/clanwarleagues/wars/%23MISSING_WAR':
-                        jsonResponse(res, 404, { reason: 'notFound' });
-                        return;
-                    case '/clanwarleagues/wars/%23FOUND_WAR':
-                        abortController.abort(new Error('stop-after-round-1'));
-                        jsonResponse(res, 200, {
-                            state: 'inWar',
-                            teamSize: 15,
-                            preparationStartTime: '20260801T000000.000Z',
-                            clan: { tag: '#CWL', name: 'Our', members: [] },
-                            opponent: { tag: '#OPP', name: 'Opp', members: [] },
-                        });
-                        return;
-                    default:
-                        jsonResponse(res, 500, { reason: 'unexpected' });
-                }
-            }),
+            await startLoopbackServer(
+                (_req, res, recorded) => {
+                    switch (recorded.url) {
+                        case '/clans/%23CWL/currentwar/leaguegroup':
+                            jsonResponse(res, 200, {
+                                state: 'inWar',
+                                season: '2026-08',
+                                clans: [],
+                                rounds: [
+                                    { warTags: ['#MISSING_WAR', '#FOUND_WAR'] },
+                                    { warTags: ['#SHOULD_NOT_FETCH'] },
+                                ],
+                            });
+                            return;
+                        case '/clanwarleagues/wars/%23MISSING_WAR':
+                            jsonResponse(res, 404, { reason: 'notFound' });
+                            return;
+                        case '/clanwarleagues/wars/%23FOUND_WAR':
+                            abortController.abort(new Error('stop-after-round-1'));
+                            jsonResponse(res, 200, {
+                                state: 'inWar',
+                                teamSize: 15,
+                                preparationStartTime: '20260801T000000.000Z',
+                                clan: { tag: '#CWL', name: 'Our', members: [] },
+                                opponent: { tag: '#OPP', name: 'Opp', members: [] },
+                            });
+                            return;
+                        default:
+                            jsonResponse(res, 500, { reason: 'unexpected' });
+                    }
+                },
+                { tls: true },
+            ),
         );
 
         const client = trackClient(
             new CocApiClient({
                 token: 'tok',
                 baseUrl: server.baseUrl,
+                ...(server.trustedDispatcher !== undefined
+                    ? { dispatcher: server.trustedDispatcher }
+                    : {}),
             }),
         );
 
@@ -737,96 +904,102 @@ describe('CocApiClient integration with loopback HTTP/HTTPS server', () => {
         let round2Available = false;
 
         const server = trackServer(
-            await startLoopbackServer((req, res) => {
-                switch (req.url) {
-                    case '/clans/%232PPLQ/currentwar/leaguegroup':
-                        jsonResponse(res, 200, {
-                            state: 'inWar',
-                            season: '2026-08',
-                            clans: [
-                                {
-                                    tag: '#2PPLQ',
-                                    members: [
-                                        { tag: '#PLAYER1', name: 'Leader', townHallLevel: 16 },
-                                    ],
-                                },
-                            ],
-                            rounds: [
-                                { warTags: ['#0', '#0'] },
-                                { warTags: ['#WAR_R2_404'] },
-                                { warTags: ['#WAR_R3_OTHER'] },
-                                { warTags: ['#WAR_R4_404', '#WAR_R4_OURS'] },
-                                { warTags: ['#0', '#WAR_R5_OURS'] },
-                            ],
-                        });
-                        return;
+            await startLoopbackServer(
+                (req, res) => {
+                    switch (req.url) {
+                        case '/clans/%232PPLQ/currentwar/leaguegroup':
+                            jsonResponse(res, 200, {
+                                state: 'inWar',
+                                season: '2026-08',
+                                clans: [
+                                    {
+                                        tag: '#2PPLQ',
+                                        members: [
+                                            { tag: '#PLAYER1', name: 'Leader', townHallLevel: 16 },
+                                        ],
+                                    },
+                                ],
+                                rounds: [
+                                    { warTags: ['#0', '#0'] },
+                                    { warTags: ['#WAR_R2_404'] },
+                                    { warTags: ['#WAR_R3_OTHER'] },
+                                    { warTags: ['#WAR_R4_404', '#WAR_R4_OURS'] },
+                                    { warTags: ['#0', '#WAR_R5_OURS'] },
+                                ],
+                            });
+                            return;
 
-                    case '/clanwarleagues/wars/%23WAR_R2_404':
-                        if (!round2Available) {
+                        case '/clanwarleagues/wars/%23WAR_R2_404':
+                            if (!round2Available) {
+                                jsonResponse(res, 404, { reason: 'notFound' });
+                                return;
+                            }
+                            jsonResponse(res, 200, {
+                                state: 'warEnded',
+                                teamSize: 15,
+                                preparationStartTime: '20260802T000000.000Z',
+                                startTime: '20260803T000000.000Z',
+                                endTime: '20260804T000000.000Z',
+                                clan: { tag: '#2PPLQ', name: 'Clash Clan', members: [] },
+                                opponent: { tag: '#OPP2', name: 'Opp 2', members: [] },
+                            });
+                            return;
+
+                        case '/clanwarleagues/wars/%23WAR_R3_OTHER':
+                            jsonResponse(res, 200, {
+                                state: 'warEnded',
+                                teamSize: 15,
+                                preparationStartTime: '20260803T000000.000Z',
+                                startTime: '20260804T000000.000Z',
+                                endTime: '20260805T000000.000Z',
+                                clan: { tag: '#OTHER1', name: 'Other 1', members: [] },
+                                opponent: { tag: '#OTHER2', name: 'Other 2', members: [] },
+                            });
+                            return;
+
+                        case '/clanwarleagues/wars/%23WAR_R4_404':
                             jsonResponse(res, 404, { reason: 'notFound' });
                             return;
-                        }
-                        jsonResponse(res, 200, {
-                            state: 'warEnded',
-                            teamSize: 15,
-                            preparationStartTime: '20260802T000000.000Z',
-                            startTime: '20260803T000000.000Z',
-                            endTime: '20260804T000000.000Z',
-                            clan: { tag: '#2PPLQ', name: 'Clash Clan', members: [] },
-                            opponent: { tag: '#OPP2', name: 'Opp 2', members: [] },
-                        });
-                        return;
 
-                    case '/clanwarleagues/wars/%23WAR_R3_OTHER':
-                        jsonResponse(res, 200, {
-                            state: 'warEnded',
-                            teamSize: 15,
-                            preparationStartTime: '20260803T000000.000Z',
-                            startTime: '20260804T000000.000Z',
-                            endTime: '20260805T000000.000Z',
-                            clan: { tag: '#OTHER1', name: 'Other 1', members: [] },
-                            opponent: { tag: '#OTHER2', name: 'Other 2', members: [] },
-                        });
-                        return;
+                        case '/clanwarleagues/wars/%23WAR_R4_OURS':
+                            jsonResponse(res, 200, {
+                                state: 'warEnded',
+                                teamSize: 15,
+                                preparationStartTime: '20260804T000000.000Z',
+                                startTime: '20260805T000000.000Z',
+                                endTime: '20260806T000000.000Z',
+                                clan: { tag: '#OPP4', name: 'Opp 4', members: [] },
+                                opponent: { tag: '#2PPLQ', name: 'Clash Clan', members: [] },
+                            });
+                            return;
 
-                    case '/clanwarleagues/wars/%23WAR_R4_404':
-                        jsonResponse(res, 404, { reason: 'notFound' });
-                        return;
+                        case '/clanwarleagues/wars/%23WAR_R5_OURS':
+                            jsonResponse(res, 200, {
+                                state: 'inWar',
+                                teamSize: 15,
+                                preparationStartTime: '20260805T000000.000Z',
+                                startTime: '20260806T000000.000Z',
+                                endTime: '20260807T000000.000Z',
+                                clan: { tag: '#2PPLQ', name: 'Clash Clan', members: [] },
+                                opponent: { tag: '#OPP5', name: 'Opp 5', members: [] },
+                            });
+                            return;
 
-                    case '/clanwarleagues/wars/%23WAR_R4_OURS':
-                        jsonResponse(res, 200, {
-                            state: 'warEnded',
-                            teamSize: 15,
-                            preparationStartTime: '20260804T000000.000Z',
-                            startTime: '20260805T000000.000Z',
-                            endTime: '20260806T000000.000Z',
-                            clan: { tag: '#OPP4', name: 'Opp 4', members: [] },
-                            opponent: { tag: '#2PPLQ', name: 'Clash Clan', members: [] },
-                        });
-                        return;
-
-                    case '/clanwarleagues/wars/%23WAR_R5_OURS':
-                        jsonResponse(res, 200, {
-                            state: 'inWar',
-                            teamSize: 15,
-                            preparationStartTime: '20260805T000000.000Z',
-                            startTime: '20260806T000000.000Z',
-                            endTime: '20260807T000000.000Z',
-                            clan: { tag: '#2PPLQ', name: 'Clash Clan', members: [] },
-                            opponent: { tag: '#OPP5', name: 'Opp 5', members: [] },
-                        });
-                        return;
-
-                    default:
-                        jsonResponse(res, 404, { reason: 'notFound' });
-                }
-            }),
+                        default:
+                            jsonResponse(res, 404, { reason: 'notFound' });
+                    }
+                },
+                { tls: true },
+            ),
         );
 
         const client = trackClient(
             new CocApiClient({
                 token: 'tok',
                 baseUrl: server.baseUrl,
+                ...(server.trustedDispatcher !== undefined
+                    ? { dispatcher: server.trustedDispatcher }
+                    : {}),
             }),
         );
 
@@ -862,9 +1035,12 @@ describe('CocApiClient integration with loopback HTTP/HTTPS server', () => {
     });
 
     it('classifies connection refused on unreachable port as retryable network error', async () => {
-        const tempServer = await startLoopbackServer((_req, res) => {
-            res.end();
-        });
+        const tempServer = await startLoopbackServer(
+            (_req, res) => {
+                res.end();
+            },
+            { tls: true },
+        );
         const closedUrl = tempServer.baseUrl;
         await tempServer.close();
 

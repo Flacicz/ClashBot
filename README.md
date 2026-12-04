@@ -21,7 +21,9 @@ pnpm install --frozen-lockfile
 
 1. Скопируйте [`config.example.json`](config.example.json) в `config.json` и замените контейнерные пути `/app/...` на
    локальные (например, `data/database.sqlite`, `migrations`, `resources/telegram/attack_guides.json`), затем создайте
-   каталог `data/`. При необходимости скорректируйте лимит отслеживаемых кланов инстанса
+   каталог `data/`. Поле `api.base_url` должно быть валидным `https://`-URL; при включении локального SSH-туннеля
+   (`api.use_tunnel: true`) поле `api.tunnel_base_url` также обязано быть `https://`-URL с loopback-хостом
+   (`localhost`, `127.0.0.1`, `::1`, `[::1]`). При необходимости скорректируйте лимит отслеживаемых кланов инстанса
    `limits.max_tracked_clans` (по умолчанию `20`).
 2. Скопируйте [`.env.example`](.env.example) в `.env` рядом с `config.json` и заполните `SUPERCELL_TOKEN` и
    `TELEGRAM_TOKEN`.

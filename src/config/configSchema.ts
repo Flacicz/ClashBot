@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { ConfigError } from '../common/errors.js';
+
 export const DEFAULT_TUNNEL_BASE_URL = 'https://localhost:8080/v1';
 export const DEFAULT_BASE_URL = 'https://api.clashofclans.com/v1/';
 export const DEFAULT_DATABASE_PATH = 'data/database.sqlite';
@@ -7,11 +9,97 @@ export const DEFAULT_MIGRATION_PATH = 'migrations';
 export const DEFAULT_ATTACK_GUIDES_PATH = 'resources/telegram/attack_guides.json';
 export const DEFAULT_MAX_TRACKED_CLANS = 20;
 
+export const LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set([
+    'localhost',
+    '127.0.0.1',
+    '::1',
+    '[::1]',
+]);
+
+export function isLoopbackHostname(hostname: string): boolean {
+    return LOOPBACK_HOSTNAMES.has(hostname.toLowerCase());
+}
+
+export interface ValidateApiBaseUrlOptions {
+    readonly fieldName: string;
+    readonly requireLoopback?: boolean;
+    readonly emptyMessage?: string;
+}
+
+export function getApiBaseUrlValidationError(
+    rawUrl: string,
+    options: ValidateApiBaseUrlOptions,
+): string | null {
+    const { fieldName, requireLoopback = false } = options;
+
+    if (rawUrl.trim().length === 0) {
+        return options.emptyMessage ?? `${fieldName} must not be empty`;
+    }
+
+    if (/\s/.test(rawUrl)) {
+        return `${fieldName} must be a valid https:// URL without whitespace`;
+    }
+
+    let parsed: URL;
+    try {
+        parsed = new URL(rawUrl);
+    } catch {
+        return `${fieldName} must be a valid https:// URL`;
+    }
+
+    if (parsed.protocol !== 'https:') {
+        return `${fieldName} must use the https:// scheme (got ${parsed.protocol})`;
+    }
+
+    if (parsed.hostname.length === 0) {
+        return `${fieldName} must be a valid https:// URL with a host`;
+    }
+
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
+        return `${fieldName} must not contain URL credentials`;
+    }
+
+    if (requireLoopback && !isLoopbackHostname(parsed.hostname)) {
+        return (
+            `${fieldName} must use a loopback host (localhost, 127.0.0.1, ::1, [::1]) ` +
+            `when tunnel mode is enabled (got ${parsed.hostname})`
+        );
+    }
+
+    return null;
+}
+
+export function assertValidApiBaseUrl(rawUrl: string, options: ValidateApiBaseUrlOptions): URL {
+    const errorMessage = getApiBaseUrlValidationError(rawUrl, options);
+    if (errorMessage !== null) {
+        throw new ConfigError(errorMessage, {
+            context: {
+                field: options.fieldName,
+                requireLoopback: options.requireLoopback ?? false,
+            },
+        });
+    }
+    return new URL(rawUrl);
+}
+
 const apiConfigSchema = z
     .object({
         use_tunnel: z.boolean().default(false),
         tunnel_base_url: z.string().default(DEFAULT_TUNNEL_BASE_URL),
-        base_url: z.string().min(1, 'base_url must not be empty').default(DEFAULT_BASE_URL),
+        base_url: z
+            .string()
+            .default(DEFAULT_BASE_URL)
+            .superRefine((value, ctx) => {
+                const error = getApiBaseUrlValidationError(value, {
+                    fieldName: 'api.base_url',
+                });
+                if (error !== null) {
+                    ctx.addIssue({
+                        code: z.ZodIssueCode.custom,
+                        message: error,
+                    });
+                }
+            }),
     })
     .default({});
 
@@ -52,12 +140,19 @@ export const jsonConfigSchema = z
         limits: limitsConfigSchema,
     })
     .superRefine((data, ctx) => {
-        if (data.api.use_tunnel && data.api.tunnel_base_url.length === 0) {
-            ctx.addIssue({
-                code: z.ZodIssueCode.custom,
-                path: ['api', 'tunnel_base_url'],
-                message: 'api.tunnel_base_url must not be empty when api.use_tunnel is true',
+        if (data.api.use_tunnel) {
+            const error = getApiBaseUrlValidationError(data.api.tunnel_base_url, {
+                fieldName: 'api.tunnel_base_url',
+                requireLoopback: true,
+                emptyMessage: 'api.tunnel_base_url must not be empty when api.use_tunnel is true',
             });
+            if (error !== null) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ['api', 'tunnel_base_url'],
+                    message: error,
+                });
+            }
         }
     });
 

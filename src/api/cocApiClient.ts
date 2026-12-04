@@ -1,7 +1,7 @@
 import { Agent, type Dispatcher, fetch as undiciFetch } from 'undici';
 
-import { AbortError, ConfigError, isAbortError } from '../common/errors.js';
-import { type AppConfig } from '../config/configSchema.js';
+import { AbortError, isAbortError } from '../common/errors.js';
+import { type AppConfig, assertValidApiBaseUrl } from '../config/configSchema.js';
 import {
     CocApiError,
     classifyHttpStatus,
@@ -75,13 +75,13 @@ export class CocApiClient implements ClashOfClansApi {
         const useTunnel = options.useTunnel ?? false;
         const selectedBaseUrl = useTunnel ? (options.tunnelBaseUrl ?? '') : options.baseUrl;
 
-        if (selectedBaseUrl.length === 0) {
-            throw new ConfigError(
-                useTunnel
-                    ? 'tunnelBaseUrl must not be empty when useTunnel is true'
-                    : 'baseUrl must not be empty',
-            );
-        }
+        assertValidApiBaseUrl(selectedBaseUrl, {
+            fieldName: useTunnel ? 'tunnelBaseUrl' : 'baseUrl',
+            requireLoopback: useTunnel,
+            emptyMessage: useTunnel
+                ? 'tunnelBaseUrl must not be empty when useTunnel is true'
+                : 'baseUrl must not be empty',
+        });
 
         const timeoutMs = options.timeoutMs ?? DEFAULT_COC_API_TIMEOUT_MS;
         if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {

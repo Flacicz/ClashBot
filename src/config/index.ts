@@ -5,9 +5,14 @@ export {
     DEFAULT_MAX_TRACKED_CLANS,
     DEFAULT_MIGRATION_PATH,
     DEFAULT_TUNNEL_BASE_URL,
+    LOOPBACK_HOSTNAMES,
+    assertValidApiBaseUrl,
     envSecretsSchema,
+    getApiBaseUrlValidationError,
+    isLoopbackHostname,
     jsonConfigSchema,
     type AppConfig,
+    type ValidateApiBaseUrlOptions,
 } from './configSchema.js';
 export {
     DEFAULT_CONFIG_PATH,

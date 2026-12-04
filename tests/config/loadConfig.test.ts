@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { ConfigError } from '../../src/common/errors.js';
+import { isLoopbackHostname } from '../../src/config/configSchema.js';
 import {
     DEFAULT_CONFIG_PATH,
     loadConfig,
@@ -487,5 +488,171 @@ describe('loadConfig', () => {
                 });
             }).toThrow(ConfigError);
         }
+    });
+
+    it('accepts valid https:// URLs for api.base_url', () => {
+        const validBaseUrls = [
+            'https://api.clashofclans.com/v1/',
+            'https://api.clashofclans.com/v1',
+            'HTTPS://API.CLASHOFCLANS.COM/v1',
+            'https://127.0.0.1:8443/v1',
+            'https://[::1]:8443/v1',
+        ];
+
+        for (const baseUrl of validBaseUrls) {
+            const dir = createTempDir();
+            const configPath = path.join(dir, 'config.json');
+            fs.writeFileSync(configPath, JSON.stringify({ api: { base_url: baseUrl } }), 'utf8');
+
+            const config = loadConfig(configPath, {
+                env: { SUPERCELL_TOKEN: 'sc', TELEGRAM_TOKEN: 'tg' },
+            });
+            expect(config.baseUrl).toBe(baseUrl);
+        }
+    });
+
+    it('rejects non-https, malformed, or credential-bearing api.base_url with ConfigError', () => {
+        const invalidBaseUrls = [
+            '',
+            '   ',
+            'http://api.clashofclans.com/v1',
+            'http://localhost:8080/v1',
+            'http://127.0.0.1:8080/v1',
+            'ftp://api.clashofclans.com/v1',
+            'ws://api.clashofclans.com/v1',
+            'not-a-url',
+            'api.clashofclans.com/v1',
+            '/v1',
+            'https://',
+            ' https://api.clashofclans.com/v1',
+            'https://api.clashofclans.com/v1 ',
+            'https://user:pass@api.clashofclans.com/v1',
+        ];
+
+        for (const baseUrl of invalidBaseUrls) {
+            const dir = createTempDir();
+            const configPath = path.join(dir, 'config.json');
+            fs.writeFileSync(configPath, JSON.stringify({ api: { base_url: baseUrl } }), 'utf8');
+
+            let caught: unknown;
+            try {
+                loadConfig(configPath, {
+                    env: { SUPERCELL_TOKEN: 'sc', TELEGRAM_TOKEN: 'tg' },
+                });
+            } catch (error: unknown) {
+                caught = error;
+            }
+
+            expect(
+                caught,
+                `Expected ConfigError for api.base_url=${JSON.stringify(baseUrl)}`,
+            ).toBeInstanceOf(ConfigError);
+            expect((caught as ConfigError).message).toContain('api.base_url');
+        }
+    });
+
+    it('accepts valid https:// loopback URLs for api.tunnel_base_url when use_tunnel is true', () => {
+        const validTunnelUrls = [
+            'https://localhost:8080/v1',
+            'https://LOCALHOST:8080/v1',
+            'https://localhost/v1',
+            'https://127.0.0.1:8080/v1',
+            'https://[::1]:8080/v1',
+            'https://[::1]/v1',
+        ];
+
+        for (const tunnelBaseUrl of validTunnelUrls) {
+            const dir = createTempDir();
+            const configPath = path.join(dir, 'config.json');
+            fs.writeFileSync(
+                configPath,
+                JSON.stringify({
+                    api: {
+                        use_tunnel: true,
+                        tunnel_base_url: tunnelBaseUrl,
+                    },
+                }),
+                'utf8',
+            );
+
+            const config = loadConfig(configPath, {
+                env: { SUPERCELL_TOKEN: 'sc', TELEGRAM_TOKEN: 'tg' },
+            });
+            expect(config.useTunnel).toBe(true);
+            expect(config.tunnelBaseUrl).toBe(tunnelBaseUrl);
+        }
+    });
+
+    it('rejects http://, non-URL, and non-loopback api.tunnel_base_url when use_tunnel is true', () => {
+        const invalidTunnelUrls = [
+            '',
+            '   ',
+            'not-a-url',
+            'localhost:8080/v1',
+            'https://::1:8080/v1',
+            'http://localhost:8080/v1',
+            'http://127.0.0.1:8080/v1',
+            'http://[::1]:8080/v1',
+            'ftp://localhost:8080/v1',
+            'https://localhost:8080/v1 ',
+            'https://api.clashofclans.com/v1',
+            'https://evil.example.com:8080/v1',
+            'https://host.docker.internal:8080/v1',
+            'https://0.0.0.0:8080/v1',
+            'https://192.168.1.10:8080/v1',
+            'https://127.0.0.2:8080/v1',
+            'https://localhost.evil.com:8080/v1',
+            'https://localhost@evil.com:8080/v1',
+            'https://user:pass@localhost:8080/v1',
+            'https://[::ffff:127.0.0.1]:8080/v1',
+            'https://[::]:8080/v1',
+        ];
+
+        for (const tunnelBaseUrl of invalidTunnelUrls) {
+            const dir = createTempDir();
+            const configPath = path.join(dir, 'config.json');
+            fs.writeFileSync(
+                configPath,
+                JSON.stringify({
+                    api: {
+                        use_tunnel: true,
+                        tunnel_base_url: tunnelBaseUrl,
+                    },
+                }),
+                'utf8',
+            );
+
+            let caught: unknown;
+            try {
+                loadConfig(configPath, {
+                    env: { SUPERCELL_TOKEN: 'sc', TELEGRAM_TOKEN: 'tg' },
+                });
+            } catch (error: unknown) {
+                caught = error;
+            }
+
+            expect(
+                caught,
+                `Expected ConfigError for api.tunnel_base_url=${JSON.stringify(tunnelBaseUrl)}`,
+            ).toBeInstanceOf(ConfigError);
+            expect((caught as ConfigError).message).toContain('api.tunnel_base_url');
+        }
+    });
+});
+
+describe('isLoopbackHostname', () => {
+    it('recognizes only localhost, 127.0.0.1, ::1, and [::1]', () => {
+        expect(isLoopbackHostname('localhost')).toBe(true);
+        expect(isLoopbackHostname('LOCALHOST')).toBe(true);
+        expect(isLoopbackHostname('127.0.0.1')).toBe(true);
+        expect(isLoopbackHostname('::1')).toBe(true);
+        expect(isLoopbackHostname('[::1]')).toBe(true);
+
+        expect(isLoopbackHostname('127.0.0.2')).toBe(false);
+        expect(isLoopbackHostname('0.0.0.0')).toBe(false);
+        expect(isLoopbackHostname('::')).toBe(false);
+        expect(isLoopbackHostname('host.docker.internal')).toBe(false);
+        expect(isLoopbackHostname('localhost.evil.com')).toBe(false);
+        expect(isLoopbackHostname('api.clashofclans.com')).toBe(false);
     });
 });

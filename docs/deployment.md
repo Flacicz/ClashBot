@@ -263,4 +263,8 @@ pnpm start config.local.json
 
   Скрипт поддерживает переменные `LOCAL_PORT` (`8080`), `REMOTE_HOST` (`api.clashofclans.com`), `REMOTE_PORT` (`443`) и `TUNNEL_DURATION_SEC` (`3600`).
 
-В локальном `config.json` включите `"use_tunnel": true` и укажите `"tunnel_base_url": "https://localhost:8080/v1"` (при локальном запуске внутри Docker используйте `https://host.docker.internal:8080/v1`). При `use_tunnel: true` `CocApiClient` отключает проверку TLS только в изолированном `undici` `Agent` для запросов к CoC API.
+В локальном `config.json` включите `"use_tunnel": true` и укажите `"tunnel_base_url": "https://localhost:8080/v1"`. При старте (`loadConfig`) и создании `CocApiClient` действуют строгие проверки URL и TLS:
+
+- `api.base_url` обязан быть валидным `https://`-URL; схемы `http://`, невалидные URL и URL с встроенными учётными данными отклоняются с `ConfigError`.
+- При `api.use_tunnel: true` поле `api.tunnel_base_url` обязано быть валидным `https://`-URL строго с **loopback-хостом** (`localhost`, `127.0.0.1`, `::1`, `[::1]`), что соответствует локальному SSH-туннелю (`scripts/startTunnel.sh`). Схема `http://`, не-URL и любые non-loopback адреса (включая `host.docker.internal` и внешние/LAN-хосты) отклоняются с `ConfigError`.
+- При `use_tunnel: true` `CocApiClient` отключает проверку TLS (`rejectUnauthorized: false`) только в изолированном `undici` `Agent` для запросов к проверенному loopback-адресу туннеля и никогда не отправляет `Bearer <SUPERCELL_TOKEN>` без проверки TLS на внешние узлы.

@@ -1,5 +1,3 @@
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
@@ -43,6 +41,7 @@ import {
     SECONDS_PER_HOUR,
     type ClanwarLeagueApiClient,
 } from '../../src/services/index.js';
+import { startLoopbackServer } from '../api/helpers/loopbackServer.js';
 
 const REAL_MIGRATIONS_PATH = path.resolve(import.meta.dirname, '../../migrations');
 const CLAN_TAG = '#2PPLQ';
@@ -756,86 +755,88 @@ describe('ClanwarLeagueService', () => {
         clansRepo.insertMinimalClan(CLAN_TAG);
 
         let round2Available = false;
-        const server = http.createServer((req, res) => {
-            const sendJson = (status: number, body: unknown): void => {
-                res.statusCode = status;
-                res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify(body));
-            };
+        const server = await startLoopbackServer(
+            (req, res) => {
+                const sendJson = (status: number, body: unknown): void => {
+                    res.statusCode = status;
+                    res.setHeader('Content-Type', 'application/json');
+                    res.end(JSON.stringify(body));
+                };
 
-            switch (req.url) {
-                case '/clans/%232PPLQ/currentwar/leaguegroup':
-                    sendJson(200, {
-                        state: 'inWar',
-                        season: '2026-09',
-                        clans: [
-                            {
-                                tag: CLAN_TAG,
-                                members: [{ tag: '#P1', name: 'Alice', townHallLevel: 14 }],
-                            },
-                        ],
-                        rounds: [
-                            { warTags: ['#0', '#0'] },
-                            { warTags: ['#WAR_R2_TEMP_404'] },
-                            { warTags: ['#WAR_R3_OURS'] },
-                            { warTags: ['#0'] },
-                            { warTags: ['#WAR_R5_OURS'] },
-                        ],
-                    });
-                    return;
-
-                case '/clanwarleagues/wars/%23WAR_R2_TEMP_404':
-                    if (!round2Available) {
-                        sendJson(404, { reason: 'notFound' });
+                switch (req.url) {
+                    case '/clans/%232PPLQ/currentwar/leaguegroup':
+                        sendJson(200, {
+                            state: 'inWar',
+                            season: '2026-09',
+                            clans: [
+                                {
+                                    tag: CLAN_TAG,
+                                    members: [{ tag: '#P1', name: 'Alice', townHallLevel: 14 }],
+                                },
+                            ],
+                            rounds: [
+                                { warTags: ['#0', '#0'] },
+                                { warTags: ['#WAR_R2_TEMP_404'] },
+                                { warTags: ['#WAR_R3_OURS'] },
+                                { warTags: ['#0'] },
+                                { warTags: ['#WAR_R5_OURS'] },
+                            ],
+                        });
                         return;
-                    }
-                    sendJson(200, {
-                        state: 'warEnded',
-                        teamSize: 15,
-                        preparationStartTime: '20260902T000000.000Z',
-                        startTime: '20260903T000000.000Z',
-                        endTime: '20260904T000000.000Z',
-                        clan: { tag: CLAN_TAG, name: 'Home Clan', members: [] },
-                        opponent: { tag: '#OPP2', name: 'Opponent 2', members: [] },
-                    });
-                    return;
 
-                case '/clanwarleagues/wars/%23WAR_R3_OURS':
-                    sendJson(200, {
-                        state: 'warEnded',
-                        teamSize: 15,
-                        preparationStartTime: '20260903T000000.000Z',
-                        startTime: '20260904T000000.000Z',
-                        endTime: '20260905T000000.000Z',
-                        clan: { tag: CLAN_TAG, name: 'Home Clan', members: [] },
-                        opponent: { tag: '#OPP3', name: 'Opponent 3', members: [] },
-                    });
-                    return;
+                    case '/clanwarleagues/wars/%23WAR_R2_TEMP_404':
+                        if (!round2Available) {
+                            sendJson(404, { reason: 'notFound' });
+                            return;
+                        }
+                        sendJson(200, {
+                            state: 'warEnded',
+                            teamSize: 15,
+                            preparationStartTime: '20260902T000000.000Z',
+                            startTime: '20260903T000000.000Z',
+                            endTime: '20260904T000000.000Z',
+                            clan: { tag: CLAN_TAG, name: 'Home Clan', members: [] },
+                            opponent: { tag: '#OPP2', name: 'Opponent 2', members: [] },
+                        });
+                        return;
 
-                case '/clanwarleagues/wars/%23WAR_R5_OURS':
-                    sendJson(200, {
-                        state: 'inWar',
-                        teamSize: 15,
-                        preparationStartTime: '20260905T000000.000Z',
-                        startTime: '20260906T000000.000Z',
-                        endTime: '20260907T000000.000Z',
-                        clan: { tag: '#OPP5', name: 'Opponent 5', members: [] },
-                        opponent: { tag: CLAN_TAG, name: 'Home Clan', members: [] },
-                    });
-                    return;
+                    case '/clanwarleagues/wars/%23WAR_R3_OURS':
+                        sendJson(200, {
+                            state: 'warEnded',
+                            teamSize: 15,
+                            preparationStartTime: '20260903T000000.000Z',
+                            startTime: '20260904T000000.000Z',
+                            endTime: '20260905T000000.000Z',
+                            clan: { tag: CLAN_TAG, name: 'Home Clan', members: [] },
+                            opponent: { tag: '#OPP3', name: 'Opponent 3', members: [] },
+                        });
+                        return;
 
-                default:
-                    sendJson(404, { reason: 'notFound' });
-            }
-        });
+                    case '/clanwarleagues/wars/%23WAR_R5_OURS':
+                        sendJson(200, {
+                            state: 'inWar',
+                            teamSize: 15,
+                            preparationStartTime: '20260905T000000.000Z',
+                            startTime: '20260906T000000.000Z',
+                            endTime: '20260907T000000.000Z',
+                            clan: { tag: '#OPP5', name: 'Opponent 5', members: [] },
+                            opponent: { tag: CLAN_TAG, name: 'Home Clan', members: [] },
+                        });
+                        return;
 
-        await new Promise<void>((resolve) => {
-            server.listen(0, '127.0.0.1', resolve);
-        });
-        const address = server.address() as AddressInfo;
+                    default:
+                        sendJson(404, { reason: 'notFound' });
+                }
+            },
+            { tls: true },
+        );
+
         const apiClient = new CocApiClient({
             token: 'test-token',
-            baseUrl: `http://127.0.0.1:${String(address.port)}`,
+            baseUrl: server.baseUrl,
+            ...(server.trustedDispatcher !== undefined
+                ? { dispatcher: server.trustedDispatcher }
+                : {}),
         });
 
         try {
@@ -879,15 +880,7 @@ describe('ClanwarLeagueService', () => {
             ]);
         } finally {
             await apiClient.close();
-            await new Promise<void>((resolve, reject) => {
-                server.close((err) => {
-                    if (err) {
-                        reject(err);
-                    } else {
-                        resolve();
-                    }
-                });
-            });
+            await server.close();
         }
     });
 
@@ -1043,33 +1036,35 @@ describe('ClanwarLeagueService', () => {
                 },
             };
 
-            const server = http.createServer((req, res) => {
-                const sendJson = (status: number, body: unknown): void => {
-                    res.statusCode = status;
-                    res.setHeader('Content-Type', 'application/json');
-                    res.end(JSON.stringify(body));
-                };
+            const server = await startLoopbackServer(
+                (req, res) => {
+                    const sendJson = (status: number, body: unknown): void => {
+                        res.statusCode = status;
+                        res.setHeader('Content-Type', 'application/json');
+                        res.end(JSON.stringify(body));
+                    };
 
-                switch (req.url) {
-                    case '/clans/%23CLAN_A/currentwar/leaguegroup':
-                    case '/clans/%23CLAN_B/currentwar/leaguegroup':
-                        sendJson(200, leagueGroupBody);
-                        return;
-                    case '/clanwarleagues/wars/%23WAR_AB':
-                        sendJson(200, sharedCwlWarBody);
-                        return;
-                    default:
-                        sendJson(404, { reason: 'notFound' });
-                }
-            });
+                    switch (req.url) {
+                        case '/clans/%23CLAN_A/currentwar/leaguegroup':
+                        case '/clans/%23CLAN_B/currentwar/leaguegroup':
+                            sendJson(200, leagueGroupBody);
+                            return;
+                        case '/clanwarleagues/wars/%23WAR_AB':
+                            sendJson(200, sharedCwlWarBody);
+                            return;
+                        default:
+                            sendJson(404, { reason: 'notFound' });
+                    }
+                },
+                { tls: true },
+            );
 
-            await new Promise<void>((resolve) => {
-                server.listen(0, '127.0.0.1', resolve);
-            });
-            const address = server.address() as AddressInfo;
             const apiClient = new CocApiClient({
                 token: 'test-token',
-                baseUrl: `http://127.0.0.1:${String(address.port)}`,
+                baseUrl: server.baseUrl,
+                ...(server.trustedDispatcher !== undefined
+                    ? { dispatcher: server.trustedDispatcher }
+                    : {}),
             });
 
             try {
@@ -1235,15 +1230,7 @@ describe('ClanwarLeagueService', () => {
                 ).toBe(true);
             } finally {
                 await apiClient.close();
-                await new Promise<void>((resolve, reject) => {
-                    server.close((err) => {
-                        if (err) {
-                            reject(err);
-                        } else {
-                            resolve();
-                        }
-                    });
-                });
+                await server.close();
             }
         },
     );
