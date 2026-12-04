@@ -376,7 +376,7 @@ describe('Single-instance database lock in application lifecycle', () => {
         const { logger } = createBufferingLogger();
 
         const badConfig = makeTestConfig(dbPath, {
-            attackGuidesPath: path.join(path.dirname(dbPath), 'missing-attack-guides.json'),
+            migrationPath: path.join(path.dirname(dbPath), 'missing-migrations'),
         });
 
         await expect(

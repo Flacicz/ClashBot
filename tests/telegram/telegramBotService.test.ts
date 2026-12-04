@@ -27,6 +27,7 @@ import {
     COMMAND_RATE_LIMIT_EXCEEDED_TEXT,
     type CommandRateLimiter,
     DEFERRED_SYNC_HINT_TEXT,
+    GUIDES_UNAVAILABLE_TEXT,
     MAX_CALLBACK_DATA_BYTES,
     PENDING_CLAN_SYNC_NAME,
     PRIVATE_WAR_LOG_WARNING_TEXT,
@@ -565,6 +566,7 @@ describe('TelegramBotService', () => {
 
     function createHarness(options?: {
         readonly skipBotInfo?: boolean;
+        readonly attackGuideCatalog?: AttackGuideCatalog;
         readonly pollingTimeoutSeconds?: number;
         readonly stopConfirmationTimeoutMs?: number;
         readonly cocApiClient?: ClanLookupApiClient;
@@ -592,7 +594,7 @@ describe('TelegramBotService', () => {
 
         const service = new TelegramBotService({
             telegramToken: 'test-bot-token',
-            attackGuideCatalog: createTestCatalog(),
+            attackGuideCatalog: options?.attackGuideCatalog ?? createTestCatalog(),
             clansRepo,
             subscriptionRepo,
             domainEventsRepo,
@@ -3897,6 +3899,65 @@ describe('TelegramBotService', () => {
             expect(navKeyboard[0]?.[0]?.callback_data).toBe('guides:strategy:14:zap_dragons');
             expect(navKeyboard[1]?.[0]?.callback_data).toBe('guides:townhall:14');
             expect(navKeyboard[2]?.[0]?.callback_data).toBe('menu:start');
+        });
+
+        it('reports temporary unavailability with main menu button for all guide callbacks when catalog is unavailable', async () => {
+            const { service, transport } = createHarness({
+                attackGuideCatalog: AttackGuideCatalog.unavailable(),
+            });
+
+            const guideCallbacks = [
+                'guides:townhalls',
+                'guides:townhall:14',
+                'guides:strategy:14:zap_dragons',
+                'guides:guide:14:zap_dragons_th14',
+            ];
+
+            for (const [index, data] of guideCallbacks.entries()) {
+                await service.bot.handleUpdate(
+                    makeCallbackUpdate({
+                        updateId: 8000 + index,
+                        queryId: `q-unavail-${String(index)}`,
+                        data,
+                    }),
+                );
+            }
+
+            expect(transport.answeredCallbackQueries()).toHaveLength(guideCallbacks.length);
+            expect(transport.sentMessages()).toHaveLength(0);
+            const edits = transport.editedMessages();
+            expect(edits).toHaveLength(guideCallbacks.length);
+
+            for (const edit of edits) {
+                expect(edit.parse_mode).toBe('HTML');
+                expect(edit.text).toBe(GUIDES_UNAVAILABLE_TEXT);
+                expect(getInlineKeyboard(edit)).toEqual([
+                    [{ text: '🏠 В главное меню', callback_data: 'menu:start' }],
+                ]);
+            }
+
+            // Returning to main menu and other commands continue working normally
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 8100,
+                    queryId: 'q-back-menu',
+                    data: 'menu:start',
+                }),
+            );
+            const menuEdit = transport.editedMessages()[guideCallbacks.length];
+            expect(String(menuEdit?.text)).toContain('Выберите раздел');
+
+            await service.bot.handleUpdate(
+                makeMessageUpdate({
+                    updateId: 8101,
+                    chatId: 500,
+                    chatType: 'private',
+                    userId: 500,
+                    text: '/help',
+                }),
+            );
+            expect(transport.sentMessages()).toHaveLength(1);
+            expect(String(transport.sentMessages()[0]?.text)).toContain('Помощь');
         });
 
         it('answers and safely ignores stale, unknown, broken callbacks and continues when answerCallbackQuery fails', async () => {

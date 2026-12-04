@@ -39,7 +39,7 @@ import { ClanwarService } from '../services/clanwarService.js';
 import { RaidService } from '../services/raidService.js';
 import { type SyncService } from '../services/syncService.js';
 import { TelegramSubscriptionLifecycle } from '../services/telegramSubscriptionLifecycle.js';
-import { loadAttackGuideCatalog } from '../telegram/attackGuideCatalog.js';
+import { AttackGuideCatalog, loadAttackGuideCatalog } from '../telegram/attackGuideCatalog.js';
 import { TelegramBotService } from '../telegram/telegramBotService.js';
 import { ShutdownCoordinator } from './shutdownCoordinator.js';
 
@@ -115,7 +115,16 @@ export async function createApplication(
         new MigratorManager(db, transactions, { logger }).migrate(config.migrationPath);
         logger.info('[DB] Database migrations completed successfully');
 
-        const attackGuideCatalog = loadAttackGuideCatalog(config.attackGuidesPath);
+        let attackGuideCatalog: AttackGuideCatalog;
+        try {
+            attackGuideCatalog = loadAttackGuideCatalog(config.attackGuidesPath);
+        } catch (error: unknown) {
+            logger.error(
+                { err: error, attackGuidesPath: config.attackGuidesPath },
+                '[Telegram] Failed to load attack guides catalog; starting with guides unavailable',
+            );
+            attackGuideCatalog = AttackGuideCatalog.unavailable();
+        }
 
         const cocApiClient =
             options.cocApiClient ??

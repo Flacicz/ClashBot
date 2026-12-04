@@ -179,10 +179,21 @@ describe('AttackGuideCatalog', () => {
         const filePath = createTempJsonFile({ guides: [] });
         const catalog = loadAttackGuideCatalog(filePath);
 
+        expect(catalog.isAvailable).toBe(true);
         expect(catalog.getAll()).toEqual([]);
         expect(catalog.getStrategiesForTownHall(10)).toEqual([]);
         expect(catalog.getGuidesForStrategy(10, 'any_army')).toEqual([]);
         expect(catalog.findById('any_guide')).toBeNull();
+    });
+
+    it('creates an unavailable empty catalog via AttackGuideCatalog.unavailable()', () => {
+        const catalog = AttackGuideCatalog.unavailable();
+
+        expect(catalog.isAvailable).toBe(false);
+        expect(catalog.getAll()).toEqual([]);
+        expect(catalog.getStrategiesForTownHall(14)).toEqual([]);
+        expect(catalog.getGuidesForStrategy(14, 'zap_dragons')).toEqual([]);
+        expect(catalog.findById('zap_dragons_th14', 14)).toBeNull();
     });
 
     it('throws ConfigError when guides field is missing, not an array, or JSON is invalid', () => {
@@ -522,6 +533,7 @@ describe('AttackGuideCatalog', () => {
         );
         const catalog = loadAttackGuideCatalog(repoGuidesPath);
 
+        expect(catalog.isAvailable).toBe(true);
         expect(catalog.getAll().length).toBeGreaterThan(0);
 
         for (let th = 7; th <= 18; th += 1) {

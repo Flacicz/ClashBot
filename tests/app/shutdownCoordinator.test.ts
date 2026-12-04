@@ -367,7 +367,7 @@ describe('ShutdownCoordinator and application lifecycle', () => {
 
         const cocApiClient = createAbortableCocClient(new FakeClock(), 10, closed);
         const badConfig = makeTestConfig(dbPath, {
-            attackGuidesPath: path.join(dbPath, 'missing-guides.json'),
+            migrationPath: path.join(path.dirname(dbPath), 'missing-migrations'),
         });
 
         const code = await main([], {

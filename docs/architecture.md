@@ -41,7 +41,7 @@ ClashBot — автономный сервис мониторинга клано
 4. `createApplication()` инициализирует компоненты в строгом порядке (при ошибке уже открытые ресурсы закрываются в обратном порядке через `cleanups`):
    - захватывает эксклюзивную блокировку единственного экземпляра `acquireDatabaseInstanceLock()` на sidecar-файле `<database.path>.lock` (пропускается для `:memory:`); при активном другом экземпляре немедленно завершается с `InstanceLockError` до открытия БД и запуска циклов;
    - открывает единственное соединение `Database` и применяет миграции `MigratorManager.migrate()`;
-   - загружает каталог видео-гайдов `loadAttackGuideCatalog()`;
+   - загружает каталог видео-гайдов `loadAttackGuideCatalog()` (при ошибке чтения/парсинга/валидации логирует её с уровнем `error` и продолжает запуск с `AttackGuideCatalog.unavailable()`);
    - создаёт `CocApiClient` с привязкой к `coordinator.signal`;
    - создаёт 8 репозиториев (`ClansRepo`, `ClanwarRepo`, `ClanwarsLeagueRepo`, `RaidRepo`, `SubscriptionRepo`, `DomainEventsRepo`, `NotificationRepo`, `SyncOutageRepo`);
    - собирает `NotificationWorker`, `NotificationService`, `DomainEventWorker` и `DomainEventRecorder`;

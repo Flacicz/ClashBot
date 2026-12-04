@@ -68,6 +68,7 @@ import {
     makeClanViewKeyboard,
     makeGuideListKeyboard,
     makeGuideNavigationKeyboard,
+    makeGuidesUnavailableKeyboard,
     makeHelpNavigationKeyboard,
     makeLinkInstructionsKeyboard,
     makeMirrorRuleToggleButton,
@@ -142,6 +143,8 @@ export const TEMPORARY_UPDATE_ERROR_TEXT =
     'Временная ошибка при обработке команды. Попробуйте ещё раз позже.';
 export const TEMPORARY_CALLBACK_ERROR_TEXT =
     'Временная ошибка при обработке запроса. Попробуйте ещё раз позже.';
+export const GUIDES_UNAVAILABLE_TEXT =
+    'Раздел «Гайды по атакам» временно недоступен. Попробуйте позже.';
 
 export const SUPERCELL_FAN_CONTENT_DISCLAIMER =
     'ClashBot — неофициальный фанатский проект, не связанный с Supercell и не одобренный ею. ' +
@@ -2665,12 +2668,24 @@ export class TelegramBotService {
                 await this.handleLinkInstructionsCallback(api, context);
                 break;
             case 'guides:townhalls':
+                if (!this.attackGuideCatalog.isAvailable) {
+                    await this.handleGuidesUnavailableCallback(api, context);
+                    break;
+                }
                 await this.handleTownHallListCallback(api, context);
                 break;
             case 'guides:townhall':
+                if (!this.attackGuideCatalog.isAvailable) {
+                    await this.handleGuidesUnavailableCallback(api, context);
+                    break;
+                }
                 await this.handleStrategyListCallback(api, context, callbackData.townHall);
                 break;
             case 'guides:strategy':
+                if (!this.attackGuideCatalog.isAvailable) {
+                    await this.handleGuidesUnavailableCallback(api, context);
+                    break;
+                }
                 await this.handleGuideListCallback(
                     api,
                     context,
@@ -2679,6 +2694,10 @@ export class TelegramBotService {
                 );
                 break;
             case 'guides:guide':
+                if (!this.attackGuideCatalog.isAvailable) {
+                    await this.handleGuidesUnavailableCallback(api, context);
+                    break;
+                }
                 await this.handleVideoGuideCallback(
                     api,
                     context,
@@ -3603,6 +3622,19 @@ export class TelegramBotService {
             context.messageId,
             screen.text,
             screen.keyboard,
+        );
+    }
+
+    private async handleGuidesUnavailableCallback(
+        api: Context['api'],
+        context: CallbackContext,
+    ): Promise<void> {
+        await this.editHtmlMessage(
+            api,
+            context.chatId,
+            context.messageId,
+            GUIDES_UNAVAILABLE_TEXT,
+            makeGuidesUnavailableKeyboard(),
         );
     }
 

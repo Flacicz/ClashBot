@@ -13,6 +13,7 @@ import {
     makeClanViewKeyboard,
     makeGuideListKeyboard,
     makeGuideNavigationKeyboard,
+    makeGuidesUnavailableKeyboard,
     makeHelpNavigationKeyboard,
     makeLinkInstructionsKeyboard,
     makeMirrorRuleToggleButton,
@@ -216,6 +217,7 @@ describe('Telegram inline keyboards', () => {
         expect(makeMyClansNavigationKeyboard()).toEqual(expected);
         expect(makeLinkInstructionsKeyboard()).toEqual(expected);
         expect(makeHelpNavigationKeyboard()).toEqual(expected);
+        expect(makeGuidesUnavailableKeyboard()).toEqual(expected);
     });
 
     it('builds clan unlink keyboard for each clan and appends main menu button', () => {

@@ -40,8 +40,12 @@ Telegram-слой разделён на два независимых компо
   число, по умолчанию `20`).
 
 Обязательный секрет `TELEGRAM_TOKEN` передаётся через окружение или `.env` рядом с `config.json`
-([`docs/architecture.md`](architecture.md)). Каталог гайдов загружается и валидируется при старте (`loadAttackGuideCatalog`);
-ошибка чтения файла, невалидный JSON или ошибка `zod`-схемы прерывают запуск (`ConfigError`).
+([`docs/architecture.md`](architecture.md)). Каталог гайдов загружается и валидируется при старте
+(`loadAttackGuideCatalog`, выбрасывает `ConfigError` при ошибке чтения файла, невалидном JSON или ошибке `zod`-схемы);
+при сбое загрузки `createApplication` не останавливает запуск приложения — ошибка логируется с уровнем `error`, а в
+`TelegramBotService` передаётся недоступный каталог (`AttackGuideCatalog.unavailable()`, `isAvailable = false`),
+при этом мониторинг кланов, outbox-доставка и прочие команды продолжают работать штатно, а открытие раздела «Гайды по
+атакам» и любые `guides:*` callback'и показывают сообщение о временной недоступности с кнопкой `🏠 В главное меню`.
 
 ### Long polling (`TelegramBotService`)
 
@@ -295,6 +299,10 @@ Telegram-слой разделён на два независимых компо
 | `guides:strategy:<townHall>:<armyId>` | `townHall` (`7..18`), `armyId`                              | `editMessageText` → список гайдов стратегии (если пусто — игнорируется)                                        |
 | `guides:guide:<townHall>:<guideId>`   | `townHall` (`7..18`), `guideId`                             | Проверка совместимости гайда с `townHall` (`findById(guideId, townHall)`); `sendMessage` (2 HTML-сообщения с сохранением `message_thread_id`): `escapeHtml(title)\nescapeHtml(youtubeUrl)` и кнопки навигации |
 
+Если каталог видео-гайдов недоступен (`attackGuideCatalog.isAvailable === false`), все callback'и `guides:*`
+(`guides:townhalls`, `guides:townhall:*`, `guides:strategy:*`, `guides:guide:*`) вместо навигации по гайдам выполняют
+`editMessageText` с сообщением о временной недоступности раздела и кнопкой `🏠 В главное меню` (`menu:start`).
+
 ### Интерактивные команды просмотра из SQLite (`/war`, `/cwl`, `/raid`, `/clan`)
 
 Общая инфраструктура команд просмотра (`src/telegram/viewCommon.ts`, `src/common/compactPlayerList.ts`) переиспользуется
@@ -465,7 +473,9 @@ Telegram-слой разделён на два независимых компо
 При загрузке каталога дополнительно проверяется контракт Telegram Bot API: уникальность `id` среди всех записей
 каталога (включая отключённые) и ограничение длины формируемых `callback_data` (`guides:guide:<townHall>:<id>` и
 `guides:strategy:<townHall>:<army_id>`) не более `64` байт в UTF-8 (`MAX_CALLBACK_DATA_BYTES`). Нарушение любого
-правила прерывает запуск с `ConfigError`.
+правила вызывает `ConfigError` в `loadAttackGuideCatalog`; при запуске приложения `createApplication` перехватывает эту
+ошибку, логирует её с уровнем `error` и переходит в режим деградации с `AttackGuideCatalog.unavailable()`
+(`isAvailable = false`), не останавливая мониторинг кланов и доставку уведомлений.
 
 Каталог хранится только в памяти (`AttackGuideCatalog`) и не записывается в SQLite.
 
