@@ -145,6 +145,7 @@ export const TEMPORARY_CALLBACK_ERROR_TEXT =
     'Временная ошибка при обработке запроса. Попробуйте ещё раз позже.';
 export const GUIDES_UNAVAILABLE_TEXT =
     'Раздел «Гайды по атакам» временно недоступен. Попробуйте позже.';
+export const GUIDE_NOT_FOUND_TEXT = 'Гайд не найден или недоступен для выбранной ратуши.';
 
 export const SUPERCELL_FAN_CONTENT_DISCLAIMER =
     'ClashBot — неофициальный фанатский проект, не связанный с Supercell и не одобренный ею. ' +
@@ -346,7 +347,6 @@ interface UpdateExecutionState {
     };
     unlinkCallbackCommitted?: UnlinkClanResult;
     settingsCallbackCommitted?: SettingsActionOutcome;
-    videoGuideFirstMessageSent?: boolean;
 }
 
 function assertPositiveInteger(value: number, name: string): number {
@@ -2651,6 +2651,25 @@ export class TelegramBotService {
             return;
         }
 
+        if (callbackData.kind === 'guides:guide') {
+            if (!this.attackGuideCatalog.isAvailable) {
+                await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+                if (this.activeSignal?.aborted) {
+                    return;
+                }
+                await this.handleGuidesUnavailableCallback(api, context);
+                return;
+            }
+            await this.handleVideoGuideCallback(
+                api,
+                context,
+                callbackData.townHall,
+                callbackData.guideId,
+                state,
+            );
+            return;
+        }
+
         await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
 
         if (this.activeSignal?.aborted) {
@@ -2691,19 +2710,6 @@ export class TelegramBotService {
                     context,
                     callbackData.townHall,
                     callbackData.armyId,
-                );
-                break;
-            case 'guides:guide':
-                if (!this.attackGuideCatalog.isAvailable) {
-                    await this.handleGuidesUnavailableCallback(api, context);
-                    break;
-                }
-                await this.handleVideoGuideCallback(
-                    api,
-                    context,
-                    callbackData.townHall,
-                    callbackData.guideId,
-                    state,
                 );
                 break;
         }
@@ -3657,11 +3663,15 @@ export class TelegramBotService {
         townHall: number,
     ): Promise<void> {
         const strategies = this.attackGuideCatalog.getStrategiesForTownHall(townHall);
+        const text =
+            strategies.length > 0
+                ? 'Выберите стратегию:'
+                : `Для Ратуши ${String(townHall)} пока нет доступных стратегий.`;
         await this.editHtmlMessage(
             api,
             context.chatId,
             context.messageId,
-            'Выберите стратегию:',
+            text,
             makeStrategyListKeyboard(townHall, strategies),
         );
     }
@@ -3675,6 +3685,13 @@ export class TelegramBotService {
         const guides = this.attackGuideCatalog.getGuidesForStrategy(townHall, armyId);
         if (guides.length === 0) {
             this.logger.warn({ townHall, armyId }, 'No guides found for strategy callback');
+            await this.editHtmlMessage(
+                api,
+                context.chatId,
+                context.messageId,
+                `Для выбранной стратегии на Ратуше ${String(townHall)} пока нет доступных гайдов.`,
+                makeGuideListKeyboard(townHall, guides),
+            );
             return;
         }
 
@@ -3700,23 +3717,28 @@ export class TelegramBotService {
                 { townHall, guideId },
                 'Guide not found or not available for town hall callback',
             );
+            await this.safeAnswerCallbackQuery(
+                api,
+                context.queryId,
+                {
+                    text: GUIDE_NOT_FOUND_TEXT,
+                    show_alert: true,
+                },
+                state,
+            );
             return;
         }
 
-        if (!state.videoGuideFirstMessageSent) {
-            await this.sendHtmlMessage(
-                api,
-                context.chatId,
-                `${escapeHtml(guide.title)}\n${escapeHtml(guide.youtubeUrl)}`,
-                context.messageThreadId,
-            );
-            state.videoGuideFirstMessageSent = true;
+        await this.safeAnswerCallbackQuery(api, context.queryId, undefined, state);
+
+        if (this.activeSignal?.aborted) {
+            return;
         }
 
         await this.sendHtmlMessage(
             api,
             context.chatId,
-            'Хотите вернуться обратно? Выберите раздел:',
+            `${escapeHtml(guide.title)}\n${escapeHtml(guide.youtubeUrl)}`,
             context.messageThreadId,
             makeGuideNavigationKeyboard(townHall, guide.armyId, guide.armyTitle),
         );

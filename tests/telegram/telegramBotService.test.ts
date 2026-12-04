@@ -27,6 +27,7 @@ import {
     COMMAND_RATE_LIMIT_EXCEEDED_TEXT,
     type CommandRateLimiter,
     DEFERRED_SYNC_HINT_TEXT,
+    GUIDE_NOT_FOUND_TEXT,
     GUIDES_UNAVAILABLE_TEXT,
     MAX_CALLBACK_DATA_BYTES,
     PENDING_CLAN_SYNC_NAME,
@@ -3845,17 +3846,20 @@ describe('TelegramBotService', () => {
             });
         });
 
-        it('navigates all attack guide screens (TH7-TH18 -> strategies -> guides -> two HTML messages)', async () => {
+        it('navigates all attack guide screens (TH7-TH18 -> strategies -> guides -> single combined HTML message)', async () => {
             const { service, transport } = createHarness();
 
             await service.bot.handleUpdate(makeCallbackUpdate({ data: 'guides:townhalls' }));
             const thEdit = transport.editedMessages()[0];
             expect(thEdit?.text).toBe('Выберите ратушу:');
             const thKeyboard = getInlineKeyboard(thEdit);
-            expect(thKeyboard).toHaveLength(4);
+            expect(thKeyboard).toHaveLength(5);
             expect(thKeyboard[0]?.[0]?.callback_data).toBe('guides:townhall:7');
             expect(thKeyboard[2]?.[1]?.callback_data).toBe('guides:townhall:14');
             expect(thKeyboard[3]?.[2]?.callback_data).toBe('guides:townhall:18');
+            expect(thKeyboard[4]).toEqual([
+                { text: '🏠 В главное меню', callback_data: 'menu:start' },
+            ]);
 
             await service.bot.handleUpdate(makeCallbackUpdate({ data: 'guides:townhall:14' }));
             const strategyEdit = transport.editedMessages()[1];
@@ -3886,19 +3890,138 @@ describe('TelegramBotService', () => {
                 }),
             );
             const sent = transport.sentMessages();
-            expect(sent).toHaveLength(2);
+            expect(sent).toHaveLength(1);
             expect(sent[0]?.parse_mode).toBe('HTML');
             expect(sent[0]?.message_thread_id).toBe(21);
             expect(sent[0]?.text).toBe(
                 'Zap Dragons TH14\nhttps://youtube.example/zap-dragons-th14',
             );
-            expect(sent[1]?.parse_mode).toBe('HTML');
-            expect(sent[1]?.message_thread_id).toBe(21);
-            expect(String(sent[1]?.text)).toContain('вернуться');
-            const navKeyboard = getInlineKeyboard(sent[1]);
-            expect(navKeyboard[0]?.[0]?.callback_data).toBe('guides:strategy:14:zap_dragons');
-            expect(navKeyboard[1]?.[0]?.callback_data).toBe('guides:townhall:14');
-            expect(navKeyboard[2]?.[0]?.callback_data).toBe('menu:start');
+            const navKeyboard = getInlineKeyboard(sent[0]);
+            expect(navKeyboard).toEqual([
+                [
+                    {
+                        text: '⬅️ Другие гайды: Zap Dragons',
+                        callback_data: 'guides:strategy:14:zap_dragons',
+                    },
+                ],
+                [{ text: '⬅️ К выбору стратегий', callback_data: 'guides:townhall:14' }],
+                [{ text: '🏠 В главное меню', callback_data: 'menu:start' }],
+            ]);
+        });
+
+        it('handles empty strategies list and empty guides list with clear text and back button', async () => {
+            const sparseCatalog = AttackGuideCatalog.fromJson({
+                guides: [
+                    {
+                        id: 'zap_dragons_th14',
+                        army_id: 'zap_dragons',
+                        army_title: 'Zap Dragons',
+                        variant_id: 'classic',
+                        variant_title: 'Classic',
+                        title: 'Zap Dragons TH14',
+                        town_halls: [14],
+                        youtube_url: 'https://youtube.example/zap-dragons-th14',
+                        sort_order: 1,
+                        enabled: true,
+                    },
+                    {
+                        id: 'disabled_th14_guide',
+                        army_id: 'disabled_army',
+                        army_title: 'Disabled Army',
+                        variant_id: 'hidden',
+                        variant_title: 'Hidden',
+                        title: 'Disabled Guide',
+                        town_halls: [14],
+                        youtube_url: 'https://youtube.example/disabled',
+                        sort_order: 2,
+                        enabled: false,
+                    },
+                ],
+            });
+            const { service, transport } = createHarness({ attackGuideCatalog: sparseCatalog });
+
+            // TH7 has no strategies in sparseCatalog
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 8201,
+                    queryId: 'q-empty-strategies',
+                    data: 'guides:townhall:7',
+                }),
+            );
+            // Missing strategy id on TH14 has no guides
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 8202,
+                    queryId: 'q-empty-guides-missing',
+                    data: 'guides:strategy:14:missing_strategy',
+                }),
+            );
+            // Disabled-only strategy on TH14 has no enabled guides
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 8203,
+                    queryId: 'q-empty-guides-disabled',
+                    data: 'guides:strategy:14:disabled_army',
+                }),
+            );
+
+            expect(transport.answeredCallbackQueries()).toHaveLength(3);
+            expect(transport.sentMessages()).toHaveLength(0);
+            const edits = transport.editedMessages();
+            expect(edits).toHaveLength(3);
+
+            expect(edits[0]?.text).toBe('Для Ратуши 7 пока нет доступных стратегий.');
+            expect(getInlineKeyboard(edits[0])).toEqual([
+                [{ text: '⬅️ К выбору ратуши', callback_data: 'guides:townhalls' }],
+            ]);
+
+            expect(edits[1]?.text).toBe(
+                'Для выбранной стратегии на Ратуше 14 пока нет доступных гайдов.',
+            );
+            expect(getInlineKeyboard(edits[1])).toEqual([
+                [{ text: '⬅️ К выбору стратегий', callback_data: 'guides:townhall:14' }],
+            ]);
+
+            expect(edits[2]?.text).toBe(
+                'Для выбранной стратегии на Ратуше 14 пока нет доступных гайдов.',
+            );
+            expect(getInlineKeyboard(edits[2])).toEqual([
+                [{ text: '⬅️ К выбору стратегий', callback_data: 'guides:townhall:14' }],
+            ]);
+        });
+
+        it('responds with clear alert for missing or disabled guide without overwriting chat message', async () => {
+            const { service, transport } = createHarness();
+
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 8301,
+                    queryId: 'q-guide-disabled',
+                    data: 'guides:guide:14:disabled_guide',
+                }),
+            );
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 8302,
+                    queryId: 'q-guide-missing',
+                    data: 'guides:guide:14:missing_guide',
+                }),
+            );
+
+            expect(transport.answeredCallbackQueries()).toEqual([
+                {
+                    callback_query_id: 'q-guide-disabled',
+                    text: GUIDE_NOT_FOUND_TEXT,
+                    show_alert: true,
+                },
+                {
+                    callback_query_id: 'q-guide-missing',
+                    text: GUIDE_NOT_FOUND_TEXT,
+                    show_alert: true,
+                },
+            ]);
+            expect(transport.editedMessages()).toHaveLength(0);
+            expect(transport.sentMessages()).toHaveLength(0);
         });
 
         it('reports temporary unavailability with main menu button for all guide callbacks when catalog is unavailable', async () => {
@@ -3969,9 +4092,6 @@ describe('TelegramBotService', () => {
                 'unknown:command',
                 'guides:townhall:6',
                 'guides:townhall:19',
-                'guides:strategy:14:missing_strategy',
-                'guides:guide:14:disabled_guide',
-                'guides:guide:14:missing_guide',
                 'clans:unlink:#BAD_TAG!',
                 'clans:unlink:#2PPLQ:extra',
             ];
@@ -4044,18 +4164,28 @@ describe('TelegramBotService', () => {
             );
 
             const sent = transport.sentMessages();
-            expect(sent).toHaveLength(4);
+            expect(sent).toHaveLength(2);
             expect(sent[0]?.parse_mode).toBe('HTML');
             expect(sent[0]?.text).toBe(
                 'TH14 &lt;Zap&gt; &amp; Dragons\nhttps://www.youtube.com/watch?v=abc123&amp;t=42',
             );
-            expect(sent[2]?.text).toBe(sent[0]?.text);
+            expect(getInlineKeyboard(sent[0])).toEqual([
+                [
+                    {
+                        text: '⬅️ Другие гайды: Zap & Dragons',
+                        callback_data: 'guides:strategy:14:zap_dragons',
+                    },
+                ],
+                [{ text: '⬅️ К выбору стратегий', callback_data: 'guides:townhall:14' }],
+                [{ text: '🏠 В главное меню', callback_data: 'menu:start' }],
+            ]);
+            expect(sent[1]?.text).toBe(sent[0]?.text);
         });
 
-        it('ignores guide callback when guide is incompatible with callback townHall and allows universal guides', async () => {
+        it('responds with alert when guide is incompatible with callback townHall and sends single message for universal guides', async () => {
             const { service, transport } = createHarness();
 
-            // zap_dragons_th14 is only for TH14; requesting it under TH15 must be ignored
+            // zap_dragons_th14 is only for TH14; requesting it under TH15 must respond with an alert
             await service.bot.handleUpdate(
                 makeCallbackUpdate({
                     queryId: 'mismatch-1',
@@ -4069,7 +4199,18 @@ describe('TelegramBotService', () => {
                 }),
             );
 
-            expect(transport.answeredCallbackQueries()).toHaveLength(2);
+            expect(transport.answeredCallbackQueries()).toEqual([
+                {
+                    callback_query_id: 'mismatch-1',
+                    text: GUIDE_NOT_FOUND_TEXT,
+                    show_alert: true,
+                },
+                {
+                    callback_query_id: 'mismatch-2',
+                    text: GUIDE_NOT_FOUND_TEXT,
+                    show_alert: true,
+                },
+            ]);
             expect(transport.sentMessages()).toHaveLength(0);
             expect(transport.editedMessages()).toHaveLength(0);
 
@@ -4082,12 +4223,14 @@ describe('TelegramBotService', () => {
             );
 
             const sent = transport.sentMessages();
-            expect(sent).toHaveLength(2);
+            expect(sent).toHaveLength(1);
             expect(sent[0]?.text).toBe(
                 'Универсальный гайд по фаннелингу\nhttps://youtube.example/funnel',
             );
-            const navKeyboard = getInlineKeyboard(sent[1]);
+            const navKeyboard = getInlineKeyboard(sent[0]);
             expect(navKeyboard[0]?.[0]?.callback_data).toBe('guides:strategy:15:fundamentals');
+            expect(navKeyboard[1]?.[0]?.callback_data).toBe('guides:townhall:15');
+            expect(navKeyboard[2]?.[0]?.callback_data).toBe('menu:start');
         });
     });
 

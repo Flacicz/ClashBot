@@ -256,8 +256,8 @@ Telegram-слой разделён на два независимых компо
 сервис сначала валидирует `CallbackContext` (`parseCallbackContext`: обязательны `id`, `from.id`, `message.message_id`,
 `message.chat.id`; `data` по умолчанию `''`, `message_thread_id` по умолчанию `0`, `chat.type` по умолчанию `''`), затем
 отвечает на callback через `safeAnswerCallbackQuery` (ошибка ответа логируется, не прерывая обработку). Для
-`clans:card`, `clans:unlink*` и `settings:*` ответ отправляется после проверки прав и бизнес-инвариантов: при отказе в правах,
-ошибке `getChatMember`, отсутствии подписки, ошибке БД или попытке отключить последнюю категорию уведомлений пользователь
+`clans:card`, `clans:unlink*`, `settings:*` и `guides:guide` ответ отправляется после проверки прав и бизнес-инвариантов: при отказе в правах,
+ошибке `getChatMember`, отсутствии подписки или гайда, ошибке БД или попытке отключить последнюю категорию уведомлений пользователь
 получает персональное уведомление через `answerCallbackQuery` (`show_alert: true`), а общее inline-меню в чате не
 перезаписывается.
 
@@ -294,10 +294,10 @@ Telegram-слой разделён на два независимых компо
 | `settings:tz:<clanTag>`               | `clanTag` (`parseClanTag`)                                  | Проверка прав; `editMessageText` → быстрый выбор часового пояса СНГ (`UTC+2`..`UTC+7`) и кнопка «🌍 Другой пояс» |
 | `settings:tzall:<clanTag>`            | `clanTag` (`parseClanTag`)                                  | Проверка прав; `editMessageText` → сетка всех целых смещений от `UTC-12` до `UTC+14` (по 3 в ряд)             |
 | `settings:tzset:<clanTag>:<offset>`   | `clanTag` (`parseClanTag`), целое `offset` (`-12..14`)      | Проверка прав; атомарное сохранение `timezone_offset_hours` в `clan_subscriptions` и возврат на экран настроек |
-| `guides:townhalls`                    | без аргументов                                              | `editMessageText` → сетка ратуш `MIN_TOWN_HALL..MAX_TOWN_HALL` (`7..18`, по 3 в ряд)                           |
-| `guides:townhall:<townHall>`          | `parseTownHall` (`7..18`)                                   | `editMessageText` → уникальные стратегии для выбранной ратуши                                                  |
-| `guides:strategy:<townHall>:<armyId>` | `townHall` (`7..18`), `armyId`                              | `editMessageText` → список гайдов стратегии (если пусто — игнорируется)                                        |
-| `guides:guide:<townHall>:<guideId>`   | `townHall` (`7..18`), `guideId`                             | Проверка совместимости гайда с `townHall` (`findById(guideId, townHall)`); `sendMessage` (2 HTML-сообщения с сохранением `message_thread_id`): `escapeHtml(title)\nescapeHtml(youtubeUrl)` и кнопки навигации |
+| `guides:townhalls`                    | без аргументов                                              | `editMessageText` → сетка ратуш `MIN_TOWN_HALL..MAX_TOWN_HALL` (`7..18`, по 3 в ряд) и кнопка `🏠 В главное меню` (`menu:start`) |
+| `guides:townhall:<townHall>`          | `parseTownHall` (`7..18`)                                   | `editMessageText` → уникальные стратегии для выбранной ратуши с кнопкой `⬅️ К выбору ратуши` (при пустом списке — понятный текст об отсутствии стратегий и кнопка возврата) |
+| `guides:strategy:<townHall>:<armyId>` | `townHall` (`7..18`), `armyId`                              | `editMessageText` → список гайдов стратегии с кнопкой `⬅️ К выбору стратегий` (при пустом списке — понятный текст об отсутствии гайдов и кнопка возврата) |
+| `guides:guide:<townHall>:<guideId>`   | `townHall` (`7..18`), `guideId`                             | Проверка совместимости гайда с `townHall` (`findById(guideId, townHall)`); при отсутствии/несовместимости — персональный `answerCallbackQuery` (`show_alert: true`) без перезаписи сообщения; иначе `sendMessage` (одно HTML-сообщение с сохранением `message_thread_id`): `escapeHtml(title)\nescapeHtml(youtubeUrl)` и кнопки навигации `makeGuideNavigationKeyboard(...)` |
 
 Если каталог видео-гайдов недоступен (`attackGuideCatalog.isAvailable === false`), все callback'и `guides:*`
 (`guides:townhalls`, `guides:townhall:*`, `guides:strategy:*`, `guides:guide:*`) вместо навигации по гайдам выполняют

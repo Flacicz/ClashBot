@@ -572,6 +572,8 @@ export function makeTownHallListKeyboard(): InlineKeyboardMarkup {
         }
     }
 
+    rows.push([MAIN_MENU_BUTTON]);
+
     return {
         inline_keyboard: rows,
     };
