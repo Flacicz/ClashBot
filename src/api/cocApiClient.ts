@@ -15,6 +15,8 @@ import {
     type CompleteClanwarsLeagueData,
     type CompleteClanwarsLeagueRoundData,
     type CompleteRaidData,
+    type GetCompleteClanwarsLeagueDataOptions,
+    type GetLeagueWarRoundOptions,
 } from './models.js';
 import {
     parseClanResponse,
@@ -304,29 +306,45 @@ export class CocApiClient implements ClashOfClansApi {
         warTag: string,
         targetClanTag: string,
         signal?: AbortSignal,
+        options?: GetLeagueWarRoundOptions,
     ): Promise<CompleteClanwarData | null> {
         if (warTag === '#0' || warTag.length < 2) {
             return null;
         }
 
         const endpoint = `/clanwarleagues/wars/${encodeClanTag(warTag)}`;
+        this.throwIfAborted(endpoint, signal);
+
+        const roundCache = options?.roundCache;
+        const cached = roundCache?.get(warTag);
+        if (cached !== undefined) {
+            if (cached.kind === 'not_found') {
+                return null;
+            }
+            return parseCwlWarResponse(cached.raw, targetClanTag, endpoint);
+        }
+
         let parsed: unknown;
 
         try {
             parsed = await this.fetchJson(endpoint, signal);
         } catch (error: unknown) {
             if (isCocApiError(error) && error.kind === 'not_found') {
+                roundCache?.setNotFound(warTag);
                 return null;
             }
             throw error;
         }
 
-        return parseCwlWarResponse(parsed, targetClanTag, endpoint);
+        const warData = parseCwlWarResponse(parsed, targetClanTag, endpoint);
+        roundCache?.setFound(warTag, parsed);
+        return warData;
     }
 
     async getCompleteClanwarsLeagueData(
         clanTag: string,
         signal?: AbortSignal,
+        options?: GetCompleteClanwarsLeagueDataOptions,
     ): Promise<CompleteClanwarsLeagueData | null> {
         const endpoint = `/clans/${encodeClanTag(clanTag)}/currentwar/leaguegroup`;
         let parsed: unknown;
@@ -345,17 +363,34 @@ export class CocApiClient implements ClashOfClansApi {
             return null;
         }
 
+        const completedRounds =
+            typeof options?.completedRoundNumbers === 'function'
+                ? options.completedRoundNumbers(group.season.seasonId)
+                : options?.completedRoundNumbers;
+
+        const roundOptions: GetLeagueWarRoundOptions | undefined =
+            options?.roundCache !== undefined ? { roundCache: options.roundCache } : undefined;
+
         const warDetails: CompleteClanwarsLeagueRoundData[] = [];
         for (const [roundIndex, roundWarTags] of group.rounds.entries()) {
             this.throwIfAborted(endpoint, signal);
             const roundNumber = roundIndex + 1;
+
+            if (completedRounds?.has(roundNumber)) {
+                continue;
+            }
 
             for (const warTag of roundWarTags) {
                 if (warTag === '#0' || warTag.length < 2) {
                     continue;
                 }
 
-                const roundWar = await this.getLeagueWarRound(warTag, clanTag, signal);
+                const roundWar = await this.getLeagueWarRound(
+                    warTag,
+                    clanTag,
+                    signal,
+                    roundOptions,
+                );
                 if (roundWar !== null) {
                     warDetails.push({
                         ...roundWar,

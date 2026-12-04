@@ -19,7 +19,9 @@ export {
 } from './errors.js';
 export {
     CLAN_SIDES,
+    CwlWarRoundCache,
     WAR_TYPES,
+    type CachedCwlWarRoundEntry,
     type Clan,
     type ClanRaid,
     type ClanSide,
@@ -36,6 +38,8 @@ export {
     type CompleteClanwarsLeagueData,
     type CompleteClanwarsLeagueRoundData,
     type CompleteRaidData,
+    type GetCompleteClanwarsLeagueDataOptions,
+    type GetLeagueWarRoundOptions,
     type Player,
     type PlayerRaidSnapshot,
     type PlayerSnapshot,

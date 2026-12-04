@@ -165,6 +165,9 @@ export class ClanManager implements WakeableClanManager {
 
             const dueClans = [...newDueClans, ...existingDueClans];
 
+            let cycleCancelled = false;
+            let wokeMidCycle = false;
+
             if (dueClans.length > 0) {
                 this.logger?.info(
                     {
@@ -173,31 +176,34 @@ export class ClanManager implements WakeableClanManager {
                     },
                     '[Manager] Starting synchronization cycle',
                 );
-            }
 
-            let cycleCancelled = false;
-            let wokeMidCycle = false;
+                try {
+                    this.beginServicesSyncCycle();
 
-            for (const clanTag of dueClans) {
-                if (signal?.aborted) {
-                    break;
-                }
+                    for (const clanTag of dueClans) {
+                        if (signal?.aborted) {
+                            break;
+                        }
 
-                const scheduledDueMs = this.nextDueByClan.get(clanTag) ?? loopNowMs;
-                cycleCancelled = await this.syncClan(clanTag, signal);
-                if (cycleCancelled || signal?.aborted) {
-                    break;
-                }
+                        const scheduledDueMs = this.nextDueByClan.get(clanTag) ?? loopNowMs;
+                        cycleCancelled = await this.syncClan(clanTag, signal);
+                        if (cycleCancelled || signal?.aborted) {
+                            break;
+                        }
 
-                const finishedNowMs = this.clock.nowMs();
-                this.nextDueByClan.set(
-                    clanTag,
-                    computeNextDueMs(scheduledDueMs, finishedNowMs, this.cycleIntervalMs),
-                );
+                        const finishedNowMs = this.clock.nowMs();
+                        this.nextDueByClan.set(
+                            clanTag,
+                            computeNextDueMs(scheduledDueMs, finishedNowMs, this.cycleIntervalMs),
+                        );
 
-                if (this.isWakeRequested()) {
-                    wokeMidCycle = true;
-                    break;
+                        if (this.isWakeRequested()) {
+                            wokeMidCycle = true;
+                            break;
+                        }
+                    }
+                } finally {
+                    this.endServicesSyncCycle();
                 }
             }
 
@@ -228,6 +234,25 @@ export class ClanManager implements WakeableClanManager {
         }
 
         this.logger?.info('[Manager] Synchronization cycle stopped gracefully.');
+    }
+
+    private beginServicesSyncCycle(): void {
+        for (const service of this.services) {
+            service.beginSyncCycle?.();
+        }
+    }
+
+    private endServicesSyncCycle(): void {
+        for (const service of this.services) {
+            try {
+                service.endSyncCycle?.();
+            } catch (error: unknown) {
+                this.logger?.error(
+                    { err: error, service: service.getServiceName() },
+                    '[Manager] Failed to clean up service state at end of sync cycle',
+                );
+            }
+        }
     }
 
     private async syncClan(clanTag: string, signal?: AbortSignal): Promise<boolean> {

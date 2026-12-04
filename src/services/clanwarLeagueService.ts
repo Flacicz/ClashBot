@@ -1,6 +1,11 @@
-import type { ClashOfClansApi, Clanwar, CompleteClanwarsLeagueData } from '../api/models.js';
+import {
+    CwlWarRoundCache,
+    type ClashOfClansApi,
+    type Clanwar,
+    type CompleteClanwarsLeagueData,
+} from '../api/models.js';
 import { SystemClock, type Clock } from '../common/clock.js';
-import { AbortError, isAbortError } from '../common/errors.js';
+import { AbortError, DatabaseError, isAbortError } from '../common/errors.js';
 import type { ClanwarReference, ClanwarRepo } from '../database/repos/clanwarRepo.js';
 import type { ClanwarsLeagueRepo } from '../database/repos/clanwarsLeagueRepo.js';
 import type { SyncServiceName } from '../database/repos/syncOutageRepo.js';
@@ -110,6 +115,7 @@ export class ClanwarLeagueService implements SyncService {
     private readonly domainEventRecorder: DomainEventRecorder;
     private readonly clock: Clock;
     private readonly logger?: Logger;
+    private activeCycleRoundCache: CwlWarRoundCache | undefined;
 
     constructor(
         clanwarRepo: ClanwarRepo,
@@ -135,6 +141,15 @@ export class ClanwarLeagueService implements SyncService {
         return CLANWAR_LEAGUE_SERVICE_NAME;
     }
 
+    beginSyncCycle(): void {
+        this.activeCycleRoundCache = new CwlWarRoundCache();
+    }
+
+    endSyncCycle(): void {
+        this.activeCycleRoundCache?.clear();
+        this.activeCycleRoundCache = undefined;
+    }
+
     async updateData(clanTag: string, signal?: AbortSignal): Promise<SyncResult> {
         const serviceName = this.getServiceName();
         this.logger?.info({ service: serviceName, clanTag }, 'Starting CWL data update');
@@ -146,12 +161,26 @@ export class ClanwarLeagueService implements SyncService {
             completeLeagueData = await this.apiClient.getCompleteClanwarsLeagueData(
                 clanTag,
                 signal,
+                {
+                    completedRoundNumbers: (seasonId) =>
+                        this.clanwarsLeagueRepo.getCompletedRoundNumbers(clanTag, seasonId),
+                    ...(this.activeCycleRoundCache !== undefined
+                        ? { roundCache: this.activeCycleRoundCache }
+                        : {}),
+                },
             );
         } catch (error: unknown) {
             if (isAbortError(error)) {
                 throw error;
             }
             const message = errorMessageOf(error);
+            if (error instanceof DatabaseError) {
+                this.logger?.error(
+                    { err: error, service: serviceName, clanTag },
+                    'Failed to load completed CWL rounds from database',
+                );
+                return createSyncError(serviceName, clanTag, message);
+            }
             this.logger?.error(
                 { err: error, service: serviceName, clanTag },
                 'Failed to fetch CWL data from CoC API',

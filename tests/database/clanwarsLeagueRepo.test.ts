@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { DatabaseError } from '../../src/common/errors.js';
 import {
+    ClansRepo,
     ClanType,
     ClanwarRepo,
     ClanwarsLeagueRepo,
@@ -545,5 +546,126 @@ describe('ClanwarsLeagueRepo', () => {
             totalStars: 0,
         });
         expect(cwlRepo.getLatestCwlObservedAt('#HOME')).toBe(1_700_660_000);
+    });
+
+    it('loads only completed CWL warEnded round numbers for a specific clan and season', () => {
+        const { db, warRepo, cwlRepo } = setup();
+        const clansRepo = new ClansRepo(db);
+
+        clansRepo.insertMinimalClan('#HOME');
+        clansRepo.insertMinimalClan('#OTHER');
+
+        const currentSeasonId = cwlRepo.saveCWLSeason({ clanTag: '#HOME', seasonId: '2026-11' });
+        const previousSeasonId = cwlRepo.saveCWLSeason({ clanTag: '#HOME', seasonId: '2026-10' });
+        const otherClanSeasonId = cwlRepo.saveCWLSeason({
+            clanTag: '#OTHER',
+            seasonId: '2026-11',
+        });
+
+        // Empty before any rounds exist
+        expect(cwlRepo.getCompletedRoundNumbers('#HOME', '2026-11')).toEqual(new Set());
+        expect(cwlRepo.getCompletedRoundNumbers('#HOME', '2099-01')).toEqual(new Set());
+
+        const saveRound = (
+            clanTag: string,
+            warUID: string,
+            state: string,
+            warType: (typeof WarTypes)[keyof typeof WarTypes],
+            seasonId: number | null,
+            roundNumber: number | null,
+            prepTime: number,
+        ): void => {
+            warRepo.saveCompleteClanwarData(
+                {
+                    warUID,
+                    clanTag,
+                    state,
+                    warType,
+                    teamSize: 15,
+                    attacksPerMember: warType === WarTypes.CWL ? 1 : 2,
+                    preparationStartTime: prepTime,
+                    startTime: prepTime + 10_000,
+                    endTime: prepTime + 20_000,
+                    seasonId,
+                    roundNumber,
+                },
+                {
+                    home: {
+                        side: ClanType.Home,
+                        clanTag,
+                        clanName: 'Home',
+                        clanLevel: 10,
+                        attacksCount: 15,
+                        stars: 30,
+                        destructionPercentage: 80,
+                    },
+                    opponent: {
+                        side: ClanType.Opponent,
+                        clanTag: '#OPP',
+                        clanName: 'Opp',
+                        clanLevel: 10,
+                        attacksCount: 15,
+                        stars: 25,
+                        destructionPercentage: 70,
+                    },
+                },
+                [],
+                { home: [], opponent: [] },
+                prepTime + 25_000,
+            );
+        };
+
+        // Completed CWL rounds 1 and 4 for (#HOME, 2026-11) -> MUST be included
+        saveRound('#HOME', '#HOME_r1', 'warEnded', WarTypes.CWL, currentSeasonId, 1, 1_700_000_000);
+        saveRound('#HOME', '#HOME_r4', 'warEnded', WarTypes.CWL, currentSeasonId, 4, 1_700_300_000);
+
+        // Active rounds (inWar / preparation) -> MUST be excluded
+        saveRound('#HOME', '#HOME_r5', 'inWar', WarTypes.CWL, currentSeasonId, 5, 1_700_400_000);
+        saveRound(
+            '#HOME',
+            '#HOME_r6',
+            'preparation',
+            WarTypes.CWL,
+            currentSeasonId,
+            6,
+            1_700_500_000,
+        );
+
+        // Incomplete warEnded round (is_complete = 0) -> MUST be excluded
+        db.connection
+            .prepare(
+                `INSERT INTO wars(war_uid, clan_tag, state, war_type, team_size, attacks_per_member, preparation_start_time, start_time, end_time, season_id, round_number, is_complete, last_observed_at)
+                 VALUES ('#HOME_r2_incomplete', '#HOME', 'warEnded', 'cwl', 15, 1, 1700100000, 1700110000, 1700120000, ?, 2, 0, 1700125000);`,
+            )
+            .run(currentSeasonId);
+
+        // Regular war -> MUST be excluded
+        saveRound('#HOME', '#HOME_reg', 'warEnded', WarTypes.Regular, null, null, 1_699_000_000);
+
+        // Previous season of same clan -> MUST be excluded from 2026-11
+        saveRound(
+            '#HOME',
+            '#HOME_prev_r3',
+            'warEnded',
+            WarTypes.CWL,
+            previousSeasonId,
+            3,
+            1_698_000_000,
+        );
+
+        // Other clan in the same season label '2026-11' -> MUST be excluded from #HOME
+        saveRound(
+            '#OTHER',
+            '#OTHER_r2',
+            'warEnded',
+            WarTypes.CWL,
+            otherClanSeasonId,
+            2,
+            1_700_100_000,
+        );
+
+        expect(cwlRepo.getCompletedRoundNumbers('#HOME', '2026-11')).toEqual(new Set([1, 4]));
+        expect(cwlRepo.getCompletedRoundNumbers('#HOME', '2026-10')).toEqual(new Set([3]));
+        expect(cwlRepo.getCompletedRoundNumbers('#OTHER', '2026-11')).toEqual(new Set([2]));
     });
 });

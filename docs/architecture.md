@@ -116,7 +116,7 @@ ClashBot — автономный сервис мониторинга клано
 | `getCompleteClanData` | `GET /clans/{tag}` | `404` → `null` |
 | `getCompleteRaidData` | `GET /clans/{tag}/capitalraidseasons?limit=1` | `404`, пустой `items: []` или `state === 'scheduled'` → `null` |
 | `getCompleteClanwarData` | `GET /clans/{tag}/currentwar` | `state === 'notInWar'` → `null`; `403` пробрасывается как `CocApiError` |
-| `getCompleteClanwarsLeagueData` | `GET /clans/{tag}/currentwar/leaguegroup` + раунды `GET /clanwarleagues/wars/{warTag}` | `404` на группе или неактивном сезоне → `null`; пропускает `warTag === '#0'` и выбирает первый найденный раунд с участием целевого клана |
+| `getCompleteClanwarsLeagueData` | `GET /clans/{tag}/currentwar/leaguegroup` + раунды `GET /clanwarleagues/wars/{warTag}` | `404` на группе или неактивном сезоне → `null`; пропускает `warTag === '#0'` и уже завершённые раунды из опции `completedRoundNumbers` (сохраняя исходный 1-based `roundNumber = roundIndex + 1`), переиспользует ответы `getLeagueWarRound(warTag)` через опциональный `CwlWarRoundCache` на цикл синхронизации и выбирает первый найденный раунд с участием целевого клана |
 
 Все ответы `200 OK` валидируются схемами `zod` (`src/api/schemas.ts`) до любых записей в SQLite и генерации доменных событий: обязательные теги кланов, игроков и защитников должны быть непустыми и начинаться с `#` (без подстановок `'unknown'`/`''`), `getCompleteClanData` сверяет `clan.tag` с запрошенным тегом без учёта регистра, а для активных войн (`preparation`, `inWar`, `warEnded`) и не-`scheduled` рейдовых сезонов требуются валидные ненулевые временные метки (`parseApiTimeToUnix(...) > 0`); для `notInWar`, `scheduled` и необязательных декоративных полей сохраняется мягкая обработка. Ошибки классифицируются в `CocApiError` (`src/api/errors.ts`) со следующими `kind`:
 - **Повторяемые (`retryable: true`)**: `network`, `timeout`, `rate_limit` (HTTP `429` с разбором заголовка `Retry-After`), `server_error` (`5xx`).
@@ -128,12 +128,12 @@ ClashBot — автономный сервис мониторинга клано
 
 ### Сервисы синхронизации
 
-Все фоновые синхронизаторы реализуют интерфейс `SyncService` (`getServiceName()`, `updateData(clanTag, signal)`):
+Все фоновые синхронизаторы реализуют интерфейс `SyncService` (`getServiceName()`, `updateData(clanTag, signal)` и опциональные хуки границ цикла `beginSyncCycle?()` / `endSyncCycle?()`):
 
 1. `ClanInfoService` — запрашивает состав и параметры клана; в одной транзакции сохраняет клан, игроков и снимки (`clans`, `players`, `clan_snapshots`, `player_snapshots`), обновляет `clan_memberships` и порождает события входа, выхода и смены игровой роли. При самой первой синхронизации клана (`activeMemberships.length === 0 && latestPlayerStates.length === 0`) события не генерируются (`isInitialSync`), чтобы не рассылать весь стартовый состав. Пустой ответ `null` трактуется как ошибка синхронизации.
 2. `ClanwarService` — синхронизирует текущую обычную войну (`wars`, `war_clans`, `war_members`, `attacks`). Ответ `notInWar` и закрытый журнал войн (`403`, если это не `accessDenied.invalidIp` и не `invalid authorization`) считаются штатным успешным результатом без записи сбоя.
 3. `RaidService` — запрашивает последний доступный рейдовый уикенд. Перед сохранением `player_raid_snapshots` гарантирует наличие записей игроков через `clansRepo.insertMinimal(playerTag, playerName)` в той же транзакции (сохраняя имя участника из рейдового ответа CoC API для гостей и обновляя устаревшее имя без затирания уже известного при пустом или отсутствующем имени). Штатное отсутствие данных рейда (`null`: `404`, пустой `items: []` или `state === 'scheduled'`) считается успешным пустым результатом без ретраев и без записи сбоя.
-4. `ClanwarLeagueService` — синхронизирует сезон CWL, состав и все найденные раунды. Отсутствие активного сезона (`null`) считается штатным успешным результатом.
+4. `ClanwarLeagueService` — синхронизирует сезон CWL, состав и все найденные раунды с двухуровневым кэшированием: до обхода `rounds` загружает из БД уже завершённые (`state = 'warEnded'` и `is_complete = 1`) раунды сезона для клана и пропускает их опрос (сохраняя исходный `roundNumber = roundIndex + 1`), а в рамках одного цикла `ClanManager.syncAll` переиспользует ответы `getLeagueWarRound(warTag)` через `CwlWarRoundCache` (с автоматическим сбросом в `endSyncCycle()`, поэтому активные раунды `preparation` / `inWar` между циклами не кэшируются). Отсутствие активного сезона (`null`) считается штатным успешным результатом.
 
 ### Оркестрация в `ClanManager` (`src/services/clanManager.ts`)
 
@@ -145,7 +145,7 @@ ClashBot — автономный сервис мониторинга клано
 
 На каждой итерации `syncAll()`:
 1. Загружает активные теги кланов через `clansRepo.getTrackedClans()` (`tracking_enabled = 1`), очищает из `nextDueByClan` снятые с отслеживания кланы и выбирает созревшие кланы (`due <= now`), ставя впервые обнаруженные кланы в начало очереди.
-2. Последовательно обходит пары `(clanTag, service)` для созревших кланов и после завершения клана пересчитывает его `next_due` от планового времени слота (`scheduledDue + cycleIntervalMs`). При перерасходе интервала (`overrun`) пропущенные слоты перескакиваются до ближайшего будущего слота без серии догоняющих циклов.
+2. При наличии созревших кланов вызывает `beginSyncCycle?.()` у сервисов, последовательно обходит пары `(clanTag, service)` и после завершения клана пересчитывает его `next_due` от планового времени слота (`scheduledDue + cycleIntervalMs`), а по выходу из цикла (включая `AbortSignal` и пробуждение `notify()`) гарантированно вызывает `endSyncCycle?.()` в `finally` для сброса циклического кэша. При перерасходе интервала (`overrun`) пропущенные слоты перескакиваются до ближайшего будущего слота без серии догоняющих циклов.
 3. Прерывание по `AbortSignal` выбрасывает `AbortError` и завершает цикл без инкремента сбоев.
 4. Если сервис исчерпал попытки (`!result.successFlag`), `ClanManager` в отдельной транзакции регистрирует/инкрементирует открытый эпизод в `sync_outages` и записывает `SyncFailureEvent`.
 5. При успешном результате (`result.successFlag`) проверяется открытый эпизод `sync_outages`; если он был открыт, эпизод закрывается (`recovered_at`) и в той же транзакции записывается `SyncRecoveryEvent`.

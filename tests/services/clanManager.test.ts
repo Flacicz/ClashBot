@@ -1442,4 +1442,69 @@ describe('ClanManager', () => {
         controller.abort();
         await runPromise;
     });
+
+    it('invokes beginSyncCycle and endSyncCycle symmetrically per cycle including mid-cycle abort', async () => {
+        const ctx = createTestContext();
+        ctx.seedTrackedClan('#CLAN1');
+        ctx.seedTrackedClan('#CLAN2');
+
+        const clock = new FakeClock(1_700_000_000_000);
+        const controller = new AbortController();
+        const trace: string[] = [];
+        let cycleCount = 0;
+
+        const lifecycleService: SyncService = {
+            getServiceName: () => 'ClanwarLeagueService',
+            beginSyncCycle: () => {
+                cycleCount += 1;
+                trace.push(`begin:${String(cycleCount)}`);
+            },
+            endSyncCycle: () => {
+                trace.push(`end:${String(cycleCount)}`);
+            },
+            updateData: (clanTag: string) => {
+                trace.push(`update:${String(cycleCount)}:${clanTag}`);
+                if (cycleCount === 2 && clanTag === '#CLAN1') {
+                    controller.abort();
+                }
+                return Promise.resolve(createSyncSuccess('ClanwarLeagueService', clanTag));
+            },
+        };
+
+        const manager = new ClanManager(
+            [lifecycleService],
+            ctx.clansRepo,
+            ctx.syncOutageRepo,
+            ctx.transactionManager,
+            ctx.recorder,
+            {
+                clock,
+                cycleIntervalMs: DEFAULT_SYNC_CYCLE_INTERVAL_MS,
+                retryPolicy: new RetryPolicy({
+                    maxAttempts: 1,
+                    initialDelayMs: 0,
+                    maxDelayMs: 0,
+                }),
+            },
+        );
+
+        const runPromise = manager.syncAll(controller.signal);
+
+        await waitForCondition(() => clock.pendingSleepCount() === 1);
+        expect(trace).toEqual(['begin:1', 'update:1:#CLAN1', 'update:1:#CLAN2', 'end:1']);
+
+        // Cycle 2 aborts right after #CLAN1 -> end:2 must still run in finally
+        clock.advance(DEFAULT_SYNC_CYCLE_INTERVAL_MS);
+        await runPromise;
+
+        expect(trace).toEqual([
+            'begin:1',
+            'update:1:#CLAN1',
+            'update:1:#CLAN2',
+            'end:1',
+            'begin:2',
+            'update:2:#CLAN1',
+            'end:2',
+        ]);
+    });
 });
