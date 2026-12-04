@@ -10,6 +10,7 @@ import {
     loadConfig,
     loadConfigFromArgs,
     loadDotEnv,
+    parseDotEnv,
     resolveConfigPath,
 } from '../../src/config/loadConfig.js';
 
@@ -91,7 +92,7 @@ describe('loadDotEnv', () => {
         }).toThrow(ConfigError);
     });
 
-    it('throws ConfigError on line starting with "="', () => {
+    it('throws ConfigError on line starting with "=" or whitespace before "="', () => {
         const dir = createTempDir();
         const envPath = path.join(dir, '.env');
         fs.writeFileSync(envPath, '=missing-key\n', 'utf8');
@@ -99,6 +100,117 @@ describe('loadDotEnv', () => {
         expect(() => {
             loadDotEnv(envPath, {});
         }).toThrow(ConfigError);
+
+        expect(() => {
+            parseDotEnv('   =missing-key\n');
+        }).toThrow(ConfigError);
+    });
+});
+
+describe('parseDotEnv', () => {
+    it('strips UTF-8 BOM at the beginning of content', () => {
+        const entries = parseDotEnv(
+            '\uFEFFSUPERCELL_TOKEN=sc-token\r\nTELEGRAM_TOKEN=tg-token\r\n',
+        );
+        expect(entries).toEqual([
+            ['SUPERCELL_TOKEN', 'sc-token'],
+            ['TELEGRAM_TOKEN', 'tg-token'],
+        ]);
+
+        const entriesWithLeadingComment = parseDotEnv(
+            '\uFEFF   # BOM followed by indented comment\nSUPERCELL_TOKEN=sc-2\n',
+        );
+        expect(entriesWithLeadingComment).toEqual([['SUPERCELL_TOKEN', 'sc-2']]);
+
+        expect(parseDotEnv('\uFEFF')).toEqual([]);
+    });
+
+    it('ignores whitespace-only lines and comments with leading whitespace', () => {
+        const content = [
+            '   ',
+            '\t \t',
+            '   # indented comment',
+            '\t# tab-indented comment',
+            'SUPERCELL_TOKEN=sc-ok',
+            '   ',
+            'CLAN_TAG=#2PP',
+        ].join('\r\n');
+
+        expect(parseDotEnv(content)).toEqual([
+            ['SUPERCELL_TOKEN', 'sc-ok'],
+            ['CLAN_TAG', '#2PP'],
+        ]);
+    });
+
+    it('trims whitespace around keys and unquoted values while preserving internal spaces', () => {
+        const content = [
+            '  SUPERCELL_TOKEN  =  abc=def==  ',
+            '\tTELEGRAM_TOKEN\t=\t12345:XYZ\t',
+            '  PHRASE =  hello   world  ',
+            'EMPTY=',
+            'ONLY_SPACES=   \t  ',
+        ].join('\n');
+
+        expect(parseDotEnv(content)).toEqual([
+            ['SUPERCELL_TOKEN', 'abc=def=='],
+            ['TELEGRAM_TOKEN', '12345:XYZ'],
+            ['PHRASE', 'hello   world'],
+            ['EMPTY', ''],
+            ['ONLY_SPACES', ''],
+        ]);
+    });
+
+    it('strips paired outer single and double quotes and preserves inner whitespace', () => {
+        const content = [
+            'DOUBLE="sc=token==1"',
+            "SINGLE='12345:XYZ'",
+            '  SPACED_DOUBLE  =  "  keep inner spaces  "  ',
+            "  SPACED_SINGLE  =  '  keep single spaces  '  ",
+            'EMPTY_DOUBLE=""',
+            "EMPTY_SINGLE=''",
+            'INNER_SINGLE="it\'s ok"',
+            'INNER_DOUBLE=\'say "hi"\'',
+            'HASH_QUOTED="#2PP"',
+        ].join('\n');
+
+        expect(parseDotEnv(content)).toEqual([
+            ['DOUBLE', 'sc=token==1'],
+            ['SINGLE', '12345:XYZ'],
+            ['SPACED_DOUBLE', '  keep inner spaces  '],
+            ['SPACED_SINGLE', '  keep single spaces  '],
+            ['EMPTY_DOUBLE', ''],
+            ['EMPTY_SINGLE', ''],
+            ['INNER_SINGLE', "it's ok"],
+            ['INNER_DOUBLE', 'say "hi"'],
+            ['HASH_QUOTED', '#2PP'],
+        ]);
+    });
+
+    it('throws ConfigError with line number on unclosed or mismatched quotes without leaking values', () => {
+        const invalidCases = [
+            'SUPERCELL_TOKEN="secret-unclosed',
+            "SUPERCELL_TOKEN='secret-unclosed",
+            'SUPERCELL_TOKEN="',
+            "SUPERCELL_TOKEN='",
+            'SUPERCELL_TOKEN="mismatched-secret\'',
+            'SUPERCELL_TOKEN=\'mismatched-secret"',
+            'SUPERCELL_TOKEN="secret-value" trailing',
+        ];
+
+        for (const invalidLine of invalidCases) {
+            let caught: unknown;
+            try {
+                parseDotEnv(`# header\n${invalidLine}\n`);
+            } catch (error: unknown) {
+                caught = error;
+            }
+
+            expect(caught).toBeInstanceOf(ConfigError);
+            const configError = caught as ConfigError;
+            expect(configError.message).toMatch(/Unclosed quote in \.env line 2/);
+            expect(configError.message).not.toContain('secret');
+            expect(configError.context).toEqual({ lineNumber: 2 });
+        }
     });
 });
 
@@ -229,7 +341,7 @@ describe('loadConfig', () => {
         }).toThrow(ConfigError);
     });
 
-    it('throws ConfigError when required secrets are missing or empty', () => {
+    it('throws ConfigError when required secrets are missing, empty, or whitespace-only', () => {
         const dir = createTempDir();
         const configPath = path.join(dir, 'config.json');
         fs.writeFileSync(configPath, JSON.stringify({}), 'utf8');
@@ -241,6 +353,57 @@ describe('loadConfig', () => {
         expect(() => {
             loadConfig(configPath, { env: { SUPERCELL_TOKEN: 'sc', TELEGRAM_TOKEN: '' } });
         }).toThrow(ConfigError);
+
+        expect(() => {
+            loadConfig(configPath, { env: { SUPERCELL_TOKEN: '   ', TELEGRAM_TOKEN: 'tg' } });
+        }).toThrow(ConfigError);
+
+        expect(() => {
+            loadConfig(configPath, { env: { SUPERCELL_TOKEN: 'sc', TELEGRAM_TOKEN: '\t \n' } });
+        }).toThrow(ConfigError);
+    });
+
+    it('loads .env with UTF-8 BOM, indented comments, whitespace, and quoted tokens', () => {
+        const dir = createTempDir();
+        const configPath = path.join(dir, 'config.json');
+        const envPath = path.join(dir, '.env');
+
+        fs.writeFileSync(configPath, JSON.stringify({}), 'utf8');
+        fs.writeFileSync(
+            envPath,
+            [
+                '\uFEFF   # Secrets file',
+                '   ',
+                '  SUPERCELL_TOKEN = "sc-bom-token==" ',
+                "  TELEGRAM_TOKEN  = '12345:tg-quoted' ",
+            ].join('\r\n'),
+            'utf8',
+        );
+
+        const config = loadConfig(configPath, { env: {} });
+        expect(config.supercellToken).toBe('sc-bom-token==');
+        expect(config.telegramToken).toBe('12345:tg-quoted');
+    });
+
+    it('throws ConfigError when .env tokens are empty or whitespace-only', () => {
+        const cases = [
+            'SUPERCELL_TOKEN=   \nTELEGRAM_TOKEN=tg-ok\n',
+            'SUPERCELL_TOKEN="   "\nTELEGRAM_TOKEN=tg-ok\n',
+            "SUPERCELL_TOKEN=sc-ok\nTELEGRAM_TOKEN=' \t '\n",
+        ];
+
+        for (const envContent of cases) {
+            const dir = createTempDir();
+            const configPath = path.join(dir, 'config.json');
+            const envPath = path.join(dir, '.env');
+
+            fs.writeFileSync(configPath, JSON.stringify({}), 'utf8');
+            fs.writeFileSync(envPath, envContent, 'utf8');
+
+            expect(() => {
+                loadConfig(configPath, { env: {} });
+            }).toThrow(ConfigError);
+        }
     });
 
     it('throws ConfigError when use_tunnel is true and tunnel_base_url is empty', () => {

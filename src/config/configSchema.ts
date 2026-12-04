@@ -62,8 +62,18 @@ export const jsonConfigSchema = z
     });
 
 export const envSecretsSchema = z.object({
-    SUPERCELL_TOKEN: z.string().min(1, 'SUPERCELL_TOKEN is required and must not be empty'),
-    TELEGRAM_TOKEN: z.string().min(1, 'TELEGRAM_TOKEN is required and must not be empty'),
+    SUPERCELL_TOKEN: z
+        .string()
+        .refine(
+            (value) => value.trim().length > 0,
+            'SUPERCELL_TOKEN is required and must not be empty',
+        ),
+    TELEGRAM_TOKEN: z
+        .string()
+        .refine(
+            (value) => value.trim().length > 0,
+            'TELEGRAM_TOKEN is required and must not be empty',
+        ),
 });
 
 export interface AppConfig {

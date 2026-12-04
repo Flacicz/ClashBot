@@ -26,28 +26,55 @@ export function resolveConfigPath(
     return defaultPath;
 }
 
+function parseDotEnvValue(rawValue: string, lineNumber: number): string {
+    const trimmedValue = rawValue.trim();
+    if (trimmedValue.length === 0) {
+        return '';
+    }
+
+    const firstChar = trimmedValue[0];
+    if (firstChar === '"' || firstChar === "'") {
+        if (trimmedValue.length < 2 || !trimmedValue.endsWith(firstChar)) {
+            throw new ConfigError(`Unclosed quote in .env line ${String(lineNumber)}`, {
+                context: { lineNumber },
+            });
+        }
+        return trimmedValue.slice(1, -1);
+    }
+
+    return trimmedValue;
+}
+
 export function parseDotEnv(content: string): [string, string][] {
     const entries: [string, string][] = [];
-    const lines = content.split('\n');
+    const normalizedContent = content.startsWith('\uFEFF') ? content.slice(1) : content;
+    const lines = normalizedContent.split('\n');
 
     for (let i = 0; i < lines.length; i += 1) {
         const rawLine = lines[i] ?? '';
         const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+        const trimmedLine = line.trim();
         const lineNumber = i + 1;
 
-        if (line.length === 0 || line.startsWith('#')) {
+        if (trimmedLine.length === 0 || trimmedLine.startsWith('#')) {
             continue;
         }
 
         const separatorIndex = line.indexOf('=');
-        if (separatorIndex <= 0) {
+        if (separatorIndex === -1) {
             throw new ConfigError(`Malformed .env line ${String(lineNumber)}`, {
                 context: { lineNumber },
             });
         }
 
-        const key = line.slice(0, separatorIndex);
-        const value = line.slice(separatorIndex + 1);
+        const key = line.slice(0, separatorIndex).trim();
+        if (key.length === 0) {
+            throw new ConfigError(`Malformed .env line ${String(lineNumber)}`, {
+                context: { lineNumber },
+            });
+        }
+
+        const value = parseDotEnvValue(line.slice(separatorIndex + 1), lineNumber);
         entries.push([key, value]);
     }
 
