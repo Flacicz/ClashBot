@@ -18,6 +18,7 @@ export {
     DEFAULT_CONFIG_PATH,
     loadConfig,
     loadConfigFromArgs,
+    loadDatabasePathFromConfig,
     loadDotEnv,
     parseDotEnv,
     resolveConfigPath,

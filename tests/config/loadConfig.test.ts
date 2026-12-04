@@ -10,6 +10,7 @@ import {
     DEFAULT_CONFIG_PATH,
     loadConfig,
     loadConfigFromArgs,
+    loadDatabasePathFromConfig,
     loadDotEnv,
     parseDotEnv,
     resolveConfigPath,
@@ -654,5 +655,37 @@ describe('isLoopbackHostname', () => {
         expect(isLoopbackHostname('host.docker.internal')).toBe(false);
         expect(isLoopbackHostname('localhost.evil.com')).toBe(false);
         expect(isLoopbackHostname('api.clashofclans.com')).toBe(false);
+    });
+});
+
+describe('loadDatabasePathFromConfig', () => {
+    it('loads database.path without requiring API tokens or .env and applies default when omitted', () => {
+        const dir = createTempDir();
+        const customConfigPath = path.join(dir, 'custom.json');
+        fs.writeFileSync(
+            customConfigPath,
+            JSON.stringify({ database: { path: '/app/data/custom.sqlite' } }),
+            'utf8',
+        );
+        expect(loadDatabasePathFromConfig(customConfigPath)).toBe('/app/data/custom.sqlite');
+
+        const minimalConfigPath = path.join(dir, 'minimal.json');
+        fs.writeFileSync(minimalConfigPath, '{}', 'utf8');
+        expect(loadDatabasePathFromConfig(minimalConfigPath)).toBe('data/database.sqlite');
+    });
+
+    it('throws ConfigError for missing file, invalid JSON, or invalid schema', () => {
+        const dir = createTempDir();
+        expect(() => loadDatabasePathFromConfig(path.join(dir, 'missing.json'))).toThrow(
+            ConfigError,
+        );
+
+        const badJsonPath = path.join(dir, 'bad.json');
+        fs.writeFileSync(badJsonPath, '{not json', 'utf8');
+        expect(() => loadDatabasePathFromConfig(badJsonPath)).toThrow(ConfigError);
+
+        const badSchemaPath = path.join(dir, 'bad-schema.json');
+        fs.writeFileSync(badSchemaPath, JSON.stringify({ database: { path: '' } }), 'utf8');
+        expect(() => loadDatabasePathFromConfig(badSchemaPath)).toThrow(ConfigError);
     });
 });

@@ -59,13 +59,22 @@ export {
     type PendingDomainEventDestination,
 } from './domainEventsRepo.js';
 export {
+    DEFAULT_FAILED_NOTIFICATIONS_LIMIT,
     DEFAULT_PENDING_NOTIFICATIONS_LIMIT,
     NOTIFICATION_EXPIRED_ERROR,
     NotificationRepo,
     type ClaimReleaseOutcome,
+    type FailedNotificationRecord,
+    type FailedNotificationSkipReason,
+    type FailedNotificationsByEventType,
+    type FailedNotificationsFilter,
+    type FailedNotificationsReport,
+    type FailedNotificationsSummary,
     type NotificationRecoveryResult,
     type NotificationStatus,
     type PendingNotification,
+    type RequeueFailedOptions,
+    type RequeueFailedResult,
 } from './notificationRepo.js';
 export {
     RaidRepo,

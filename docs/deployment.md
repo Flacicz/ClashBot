@@ -139,6 +139,37 @@ docker compose up -d
 
 Откат на предыдущую сборку (при неизменной схеме БД): задайте `CLASHBOT_IMAGE_TAG=sha-<short>` в `.env` (или перед командой) и выполните `docker compose pull && docker compose up -d`. Если более новая версия уже применила несовместимую миграцию, дополнительно восстановите предрелизный снимок БД по процедуре Recovery Drill.
 
+### Диагностика и безопасный повтор `failed`-уведомлений (`outbox` CLI)
+
+Для просмотра причин отказов в outbox (`notifications` со статусом `failed`) и безопасного возврата актуальных записей в `pending` после устранения сбоя используйте встроенную подкоманду `outbox`:
+
+```bash
+# Внутри работающего Docker-контейнера (останавливать бот не требуется):
+docker compose exec clashbot node dist/cli.js outbox failed
+docker compose exec clashbot node dist/cli.js outbox requeue --dry-run
+docker compose exec clashbot node dist/cli.js outbox requeue --id 42
+
+# Локально или через npm-скрипт:
+pnpm outbox failed --config config.local.json
+pnpm outbox requeue --config config.local.json --event-type war_ended --chat-id -1001234567890 --limit 10 --dry-run
+```
+
+Поддерживаемые опции:
+
+| Опция | По умолчанию | Описание |
+| --- | --- | --- |
+| `--config <path>` | `config.json` | Путь к JSON-конфигурации (читается `database.path`, токены `.env` не требуются) |
+| `--id <n>` | — | Фильтр по ID уведомления |
+| `--event-type <type>` | — | Фильтр по `event_type` (например, `war_ended`, `war_reminder`) |
+| `--chat-id <id>` | — | Фильтр по Telegram `chat_id` (поддерживаются отрицательные ID групп/супергрупп) |
+| `--limit <n>` | `50` для `failed`, без лимита для `requeue` | Ограничение числа просматриваемых или выбираемых записей |
+| `--dry-run` | `false` | Только показать план и причины пропусков без изменения БД (только для `requeue`) |
+
+**Порядок работы с живой БД и гарантии безопасности:**
+
+- Команда открывает SQLite в режиме `WAL` с `busy_timeout = 5000` и **не захватывает** демонскую блокировку `data/database.sqlite.lock`, поэтому работает поверх запущенного контейнера без остановки бота (`failed` и `requeue --dry-run` выполняются в read-only снимке, а `requeue` — короткой транзакцией `BEGIN IMMEDIATE` с повтором при `SQLITE_BUSY`). После возврата в `pending` работающий `NotificationWorker` автоматически доставит записи на ближайшем цикле.
+- `requeue` переводит в `pending` только `failed`-записи с активной подпиской того же поколения `subscription_id` и неистёкшим `expires_at` (`expires_at IS NULL OR expires_at > now`), сбрасывает `attempts`, `next_attempt_at`, `claimed_at`, `last_error`, сохраняет ключи дедупликации `event_id` и согласованно возвращает все `failed`-части многочастных сообщений в порядке `part_index` (не дублируя уже отправленные части). Перед массовым `requeue` рекомендуется сначала запускать `--dry-run`.
+
 ## 5. Резервное копирование SQLite (`scripts/backup-sqlite.sh`)
 
 ClashBot работает с SQLite в режиме `WAL` (`PRAGMA journal_mode = WAL`), поэтому прямое копирование `database.sqlite` во время работы контейнера может дать несогласованный файл без изменений из `-wal`.
