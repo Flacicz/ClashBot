@@ -97,9 +97,18 @@ export class BaseRepository {
         context: string,
         ...params: readonly SqlBindValue[]
     ): void {
+        this.executeWithChanges(sql, operation, context, ...params);
+    }
+
+    protected executeWithChanges(
+        sql: string,
+        operation: string,
+        context: string,
+        ...params: readonly SqlBindValue[]
+    ): number {
         try {
             const stmt = this.connection.prepare(sql);
-            stmt.run(...params);
+            return stmt.run(...params).changes;
         } catch (error: unknown) {
             throw this.wrapError(error, operation, context);
         }

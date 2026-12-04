@@ -50,7 +50,7 @@ Multi-stage сборка на базе `node:24-slim` (контекст огра
    - поднимает локальную TCP-заглушку для `api.telegram.org:443` (`--network host`, `--add-host api.telegram.org:127.0.0.1`) с тестовыми токенами и временными `config.json` и `data/`;
    - ждёт в логах `[Main] Bot is running`, проверяет запуск процесса от непривилегированного пользователя (`id -u` == `1000`), отправляет `docker stop -t 15` и проверяет остановку за `<= 15` секунд с `ExitCode=0`;
    - проверяет пустой `stderr`, валидный JSON `pino` в `stdout`, наличие маркеров старта, миграций и остановки, отсутствие утечки токенов;
-   - проверяет на созданной БД `PRAGMA integrity_check` (`ok`) и 16 применённых миграций (`016_*`).
+   - проверяет на созданной БД `PRAGMA integrity_check` (`ok`) и 17 применённых миграций (`017_*`).
 4. **`publish`** (только на `push` в `main` репозитория `Flacicz/ClashBot` после успеха всех проверок): публикует проверенный образ в `ghcr.io/flacicz/clashbot` с двумя тегами — `sha-<7chars>` и `latest`.
 
 Локальная проверка Docker-сборки:
@@ -93,7 +93,7 @@ chmod 644 config.json
 sudo chown -R 1000:1000 /opt/clashbot/data
 ```
 
-Заполните `.env` в формате `KEY=value` без кавычек и с окончаниями строк LF:
+Заполните `.env` (для совместимости с Docker Compose `env_file` рекомендуется формат `KEY=value` без кавычек и с окончаниями строк LF; встроенный парсер `.env` в `loadConfig` при локальном запуске также поддерживает UTF-8 BOM, CRLF/LF, пробелы вокруг ключа/значения и парные одинарные/двойные кавычки — подробнее в [`docs/architecture.md`](architecture.md)):
 
 ```env
 SUPERCELL_TOKEN=<CLASH_OF_CLANS_API_TOKEN>
@@ -116,7 +116,7 @@ docker compose ps
 docker compose logs -f clashbot
 ```
 
-При пустом `./data` приложение создаёт `data/database.sqlite` (и пустой sidecar-файл блокировки `data/database.sqlite.lock` для программной защиты от запуска второго экземпляра на той же БД) и применяет SQL-миграции из `/app/migrations` внутри контейнера. `pino` пишет структурированный JSON в `stdout`; сообщения в Telegram форматируют даты в `UTC+3`. Блокировка `data/database.sqlite.lock` опирается на файловые блокировки ядра ОС: она не мешает онлайн-бэкапу `scripts/backup-sqlite.sh` и режиму `WAL` и не требует ручного удаления после штатной остановки или аварийного падения контейнера.
+При пустом `./data` приложение создаёт `data/database.sqlite` (и пустой sidecar-файл блокировки `data/database.sqlite.lock` для программной защиты от запуска второго экземпляра на той же БД) и применяет 17 SQL-миграций (`001`–`017`) из `/app/migrations` внутри контейнера. `pino` пишет структурированный JSON в `stdout`; сообщения в Telegram форматируют даты в часовом поясе подписки (по умолчанию `UTC+3`, настраивается в «⚙️ Настройки» чата). Блокировка `data/database.sqlite.lock` опирается на файловые блокировки ядра ОС: она не мешает онлайн-бэкапу `scripts/backup-sqlite.sh` и режиму `WAL` и не требует ручного удаления после штатной остановки или аварийного падения контейнера.
 
 Штатное обновление:
 
@@ -138,6 +138,37 @@ docker compose up -d
 > ```
 
 Откат на предыдущую сборку (при неизменной схеме БД): задайте `CLASHBOT_IMAGE_TAG=sha-<short>` в `.env` (или перед командой) и выполните `docker compose pull && docker compose up -d`. Если более новая версия уже применила несовместимую миграцию, дополнительно восстановите предрелизный снимок БД по процедуре Recovery Drill.
+
+### Диагностика и безопасный повтор `failed`-уведомлений (`outbox` CLI)
+
+Для просмотра причин отказов в outbox (`notifications` со статусом `failed`) и безопасного возврата актуальных записей в `pending` после устранения сбоя используйте встроенную подкоманду `outbox`:
+
+```bash
+# Внутри работающего Docker-контейнера (останавливать бот не требуется):
+docker compose exec clashbot node dist/cli.js outbox failed
+docker compose exec clashbot node dist/cli.js outbox requeue --dry-run
+docker compose exec clashbot node dist/cli.js outbox requeue --id 42
+
+# Локально или через npm-скрипт:
+pnpm outbox failed --config config.local.json
+pnpm outbox requeue --config config.local.json --event-type war_ended --chat-id -1001234567890 --limit 10 --dry-run
+```
+
+Поддерживаемые опции:
+
+| Опция | По умолчанию | Описание |
+| --- | --- | --- |
+| `--config <path>` | `config.json` | Путь к JSON-конфигурации (читается `database.path`, токены `.env` не требуются) |
+| `--id <n>` | — | Фильтр по ID уведомления |
+| `--event-type <type>` | — | Фильтр по `event_type` (например, `war_ended`, `war_reminder`) |
+| `--chat-id <id>` | — | Фильтр по Telegram `chat_id` (поддерживаются отрицательные ID групп/супергрупп) |
+| `--limit <n>` | `50` для `failed`, без лимита для `requeue` | Ограничение числа просматриваемых или выбираемых записей |
+| `--dry-run` | `false` | Только показать план и причины пропусков без изменения БД (только для `requeue`) |
+
+**Порядок работы с живой БД и гарантии безопасности:**
+
+- Команда открывает SQLite в режиме `WAL` с `busy_timeout = 5000` и **не захватывает** демонскую блокировку `data/database.sqlite.lock`, поэтому работает поверх запущенного контейнера без остановки бота (`failed` и `requeue --dry-run` выполняются в read-only снимке, а `requeue` — короткой транзакцией `BEGIN IMMEDIATE` с повтором при `SQLITE_BUSY`). После возврата в `pending` работающий `NotificationWorker` автоматически доставит записи на ближайшем цикле.
+- `requeue` переводит в `pending` только `failed`-записи с активной подпиской того же поколения `subscription_id` и неистёкшим `expires_at` (`expires_at IS NULL OR expires_at > now`), сбрасывает `attempts`, `next_attempt_at`, `claimed_at`, `last_error`, сохраняет ключи дедупликации `event_id` и согласованно возвращает все `failed`-части многочастных сообщений в порядке `part_index` (не дублируя уже отправленные части). Перед массовым `requeue` рекомендуется сначала запускать `--dry-run`.
 
 ## 5. Резервное копирование SQLite (`scripts/backup-sqlite.sh`)
 
@@ -263,4 +294,8 @@ pnpm start config.local.json
 
   Скрипт поддерживает переменные `LOCAL_PORT` (`8080`), `REMOTE_HOST` (`api.clashofclans.com`), `REMOTE_PORT` (`443`) и `TUNNEL_DURATION_SEC` (`3600`).
 
-В локальном `config.json` включите `"use_tunnel": true` и укажите `"tunnel_base_url": "https://localhost:8080/v1"` (при локальном запуске внутри Docker используйте `https://host.docker.internal:8080/v1`). При `use_tunnel: true` `CocApiClient` отключает проверку TLS только в изолированном `undici` `Agent` для запросов к CoC API.
+В локальном `config.json` включите `"use_tunnel": true` и укажите `"tunnel_base_url": "https://localhost:8080/v1"`. При старте (`loadConfig`) и создании `CocApiClient` действуют строгие проверки URL и TLS:
+
+- `api.base_url` обязан быть валидным `https://`-URL; схемы `http://`, невалидные URL и URL с встроенными учётными данными отклоняются с `ConfigError`.
+- При `api.use_tunnel: true` поле `api.tunnel_base_url` обязано быть валидным `https://`-URL строго с **loopback-хостом** (`localhost`, `127.0.0.1`, `::1`, `[::1]`), что соответствует локальному SSH-туннелю (`scripts/startTunnel.sh`). Схема `http://`, не-URL и любые non-loopback адреса (включая `host.docker.internal` и внешние/LAN-хосты) отклоняются с `ConfigError`.
+- При `use_tunnel: true` `CocApiClient` отключает проверку TLS (`rejectUnauthorized: false`) только в изолированном `undici` `Agent` для запросов к проверенному loopback-адресу туннеля и никогда не отправляет `Bearer <SUPERCELL_TOKEN>` без проверки TLS на внешние узлы.

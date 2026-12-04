@@ -26,9 +26,11 @@ import {
     createSyncError,
     createSyncSuccess,
     DEFAULT_CLAN_LOAD_RETRY_DELAY_MS,
+    DEFAULT_RETENTION_CLEANUP_INTERVAL_MS,
     DEFAULT_SYNC_CYCLE_INTERVAL_MS,
     DEFAULT_SYNC_RETRY_DELAY_MS,
     RaidService,
+    SECONDS_PER_DAY,
     type ClanInfoApiClient,
     type RaidApiClient,
     type SyncResult,
@@ -221,6 +223,42 @@ describe('ClanManager', () => {
                     ctx.transactionManager,
                     ctx.recorder,
                     { clanLoadRetryDelayMs: Number.NaN },
+                ),
+        ).toThrow(RangeError);
+
+        expect(
+            () =>
+                new ClanManager(
+                    [],
+                    ctx.clansRepo,
+                    ctx.syncOutageRepo,
+                    ctx.transactionManager,
+                    ctx.recorder,
+                    { snapshotRetentionDays: 0 },
+                ),
+        ).toThrow(RangeError);
+
+        expect(
+            () =>
+                new ClanManager(
+                    [],
+                    ctx.clansRepo,
+                    ctx.syncOutageRepo,
+                    ctx.transactionManager,
+                    ctx.recorder,
+                    { snapshotRetentionDays: 1.5 },
+                ),
+        ).toThrow(RangeError);
+
+        expect(
+            () =>
+                new ClanManager(
+                    [],
+                    ctx.clansRepo,
+                    ctx.syncOutageRepo,
+                    ctx.transactionManager,
+                    ctx.recorder,
+                    { retentionCleanupIntervalMs: 0 },
                 ),
         ).toThrow(RangeError);
     });
@@ -1438,6 +1476,286 @@ describe('ClanManager', () => {
 
         expect(syncedTags).toEqual([{ clanTag: '#2PPLQ', atMs: startMs + 2 * 60 * 1000 }]);
         expect(ctx.clansRepo.getClanNameByTag('#2PPLQ')).toBe('Synced Immediately');
+
+        controller.abort();
+        await runPromise;
+    });
+
+    it('invokes beginSyncCycle and endSyncCycle symmetrically per cycle including mid-cycle abort', async () => {
+        const ctx = createTestContext();
+        ctx.seedTrackedClan('#CLAN1');
+        ctx.seedTrackedClan('#CLAN2');
+
+        const clock = new FakeClock(1_700_000_000_000);
+        const controller = new AbortController();
+        const trace: string[] = [];
+        let cycleCount = 0;
+
+        const lifecycleService: SyncService = {
+            getServiceName: () => 'ClanwarLeagueService',
+            beginSyncCycle: () => {
+                cycleCount += 1;
+                trace.push(`begin:${String(cycleCount)}`);
+            },
+            endSyncCycle: () => {
+                trace.push(`end:${String(cycleCount)}`);
+            },
+            updateData: (clanTag: string) => {
+                trace.push(`update:${String(cycleCount)}:${clanTag}`);
+                if (cycleCount === 2 && clanTag === '#CLAN1') {
+                    controller.abort();
+                }
+                return Promise.resolve(createSyncSuccess('ClanwarLeagueService', clanTag));
+            },
+        };
+
+        const manager = new ClanManager(
+            [lifecycleService],
+            ctx.clansRepo,
+            ctx.syncOutageRepo,
+            ctx.transactionManager,
+            ctx.recorder,
+            {
+                clock,
+                cycleIntervalMs: DEFAULT_SYNC_CYCLE_INTERVAL_MS,
+                retryPolicy: new RetryPolicy({
+                    maxAttempts: 1,
+                    initialDelayMs: 0,
+                    maxDelayMs: 0,
+                }),
+            },
+        );
+
+        const runPromise = manager.syncAll(controller.signal);
+
+        await waitForCondition(() => clock.pendingSleepCount() === 1);
+        expect(trace).toEqual(['begin:1', 'update:1:#CLAN1', 'update:1:#CLAN2', 'end:1']);
+
+        // Cycle 2 aborts right after #CLAN1 -> end:2 must still run in finally
+        clock.advance(DEFAULT_SYNC_CYCLE_INTERVAL_MS);
+        await runPromise;
+
+        expect(trace).toEqual([
+            'begin:1',
+            'update:1:#CLAN1',
+            'update:1:#CLAN2',
+            'end:1',
+            'begin:2',
+            'update:2:#CLAN1',
+            'end:2',
+        ]);
+    });
+
+    it('runs daily snapshot retention cleanup keeping latest snapshots, open outages, domain_events, and notifications', async () => {
+        const ctx = createTestContext();
+        ctx.seedTrackedClan('#CLAN1', { managementChatId: 2001 });
+        ctx.clansRepo.insertMinimalClan('#CLAN2');
+        ctx.clansRepo.disableTracking('#CLAN2');
+
+        const startSec = 1_800_000_000;
+        const retentionDays = 30;
+        const cutoffSec = startSec - retentionDays * SECONDS_PER_DAY;
+
+        // Seed clan_snapshots: #CLAN1 has 2 old + 1 recent; #CLAN2 has 2 old only (latest must be kept)
+        ctx.db.connection
+            .prepare(
+                `INSERT INTO clan_snapshots (clan_tag, type, clan_points, created_at)
+                 VALUES
+                    ('#CLAN1', 'open', 100, ?),
+                    ('#CLAN1', 'open', 200, ?),
+                    ('#CLAN1', 'open', 300, ?),
+                    ('#CLAN2', 'open', 400, ?),
+                    ('#CLAN2', 'open', 500, ?);`,
+            )
+            .run(cutoffSec - 500, cutoffSec - 10, cutoffSec + 10, cutoffSec - 500, cutoffSec - 10);
+
+        // Seed players and player_snapshots: #P1 has 2 old + 1 recent; #P2 has 2 old only (latest must be kept)
+        ctx.clansRepo.savePlayers([
+            { tag: '#P1', name: 'Alice', clanTag: '#CLAN1' },
+            { tag: '#P2', name: 'Bob', clanTag: '#CLAN1' },
+        ]);
+        ctx.db.connection
+            .prepare(
+                `INSERT INTO player_snapshots (player_tag, clan_tag, role, trophies, created_at)
+                 VALUES
+                    ('#P1', '#CLAN1', 'member', 5000, ?),
+                    ('#P1', '#CLAN1', 'member', 5100, ?),
+                    ('#P1', '#CLAN1', 'elder', 5200, ?),
+                    ('#P2', '#CLAN1', 'member', 4000, ?),
+                    ('#P2', '#CLAN1', 'member', 4100, ?);`,
+            )
+            .run(cutoffSec - 500, cutoffSec - 10, cutoffSec + 10, cutoffSec - 500, cutoffSec - 10);
+
+        // Seed sync_outages: 1 expired recovered, 1 recent recovered, 1 old open
+        const expiredOutage = ctx.syncOutageRepo.recordFailure('#CLAN1', 'ClanInfoService');
+        ctx.syncOutageRepo.markRecovered(expiredOutage.id);
+        ctx.db.connection
+            .prepare('UPDATE sync_outages SET started_at = ?, recovered_at = ? WHERE id = ?;')
+            .run(cutoffSec - 1000, cutoffSec - 10, expiredOutage.id);
+
+        const recentOutage = ctx.syncOutageRepo.recordFailure('#CLAN1', 'ClanInfoService');
+        ctx.syncOutageRepo.markRecovered(recentOutage.id);
+        ctx.db.connection
+            .prepare('UPDATE sync_outages SET started_at = ?, recovered_at = ? WHERE id = ?;')
+            .run(cutoffSec - 100, cutoffSec + 10, recentOutage.id);
+
+        const openOutage = ctx.syncOutageRepo.recordFailure('#CLAN1', 'ClanwarService');
+        ctx.db.connection
+            .prepare('UPDATE sync_outages SET started_at = ? WHERE id = ?;')
+            .run(cutoffSec - 5000, openOutage.id);
+
+        // Seed old domain_events and notifications — MUST NEVER be deleted by retention cleanup
+        ctx.db.connection
+            .prepare(
+                `INSERT INTO domain_events (event_type, event_id, event_payload, payload_version, clan_tag, created_at)
+                 VALUES ('SyncFailureEvent', 'old-evt-1', '{}', 1, '#CLAN1', ?);`,
+            )
+            .run(cutoffSec - 5000);
+        ctx.db.connection
+            .prepare(
+                `INSERT INTO notifications (event_type, event_id, chat_id, message_thread_id, message_text, status, created_at, sent_at)
+                 VALUES ('SyncFailureEvent', 'old-evt-1', 2001, 0, 'msg', 'sent', ?, ?);`,
+            )
+            .run(cutoffSec - 5000, cutoffSec - 4990);
+
+        const clock = new FakeClock(startSec * 1000);
+        const { logger, info } = createMockLogger();
+        const service = new CallbackSyncService('RaidService', (tag) =>
+            createSyncSuccess('RaidService', tag),
+        );
+
+        const manager = new ClanManager(
+            [service],
+            ctx.clansRepo,
+            ctx.syncOutageRepo,
+            ctx.transactionManager,
+            ctx.recorder,
+            {
+                clock,
+                logger,
+                snapshotRetentionDays: retentionDays,
+                cycleIntervalMs: DEFAULT_SYNC_CYCLE_INTERVAL_MS,
+            },
+        );
+
+        const controller = new AbortController();
+        const runPromise = manager.syncAll(controller.signal);
+
+        await waitForCondition(() => clock.pendingSleepCount() === 1);
+
+        // Startup cleanup deleted old snapshots & expired recovered outage, kept latest & open & queues
+        expect(
+            ctx.db.connection
+                .prepare<[], { clan_tag: string; clan_points: number }>(
+                    'SELECT clan_tag, clan_points FROM clan_snapshots ORDER BY id ASC;',
+                )
+                .all(),
+        ).toEqual([
+            { clan_tag: '#CLAN1', clan_points: 300 },
+            { clan_tag: '#CLAN2', clan_points: 500 },
+        ]);
+        expect(
+            ctx.db.connection
+                .prepare<[], { player_tag: string; trophies: number }>(
+                    'SELECT player_tag, trophies FROM player_snapshots ORDER BY id ASC;',
+                )
+                .all(),
+        ).toEqual([
+            { player_tag: '#P1', trophies: 5200 },
+            { player_tag: '#P2', trophies: 4100 },
+        ]);
+        expect(ctx.getOutages().map((row) => row.id)).toEqual([recentOutage.id, openOutage.id]);
+        expect(ctx.getDomainEvents()).toHaveLength(1);
+        expect(
+            ctx.db.connection
+                .prepare<[], { count: number }>('SELECT COUNT(*) AS count FROM notifications;')
+                .get()?.count,
+        ).toBe(1);
+        expect(info).toHaveBeenCalledWith(
+            expect.objectContaining({
+                snapshotRetentionDays: retentionDays,
+                deletedClanSnapshots: 3,
+                deletedPlayerSnapshots: 3,
+                deletedSyncOutages: 1,
+            }),
+            '[Manager] Snapshot retention cleanup completed',
+        );
+
+        // Insert another snapshot that will expire once 24h elapse (cutoff advances by 86400s)
+        ctx.db.connection
+            .prepare(
+                `INSERT INTO clan_snapshots (clan_tag, type, clan_points, created_at)
+                 VALUES ('#CLAN1', 'open', 350, ?);`,
+            )
+            .run(startSec);
+
+        // 15 minutes later: cleanup must NOT run yet (daily interval not reached)
+        clock.advance(DEFAULT_SYNC_CYCLE_INTERVAL_MS);
+        await waitForCondition(() => clock.pendingSleepCount() === 1);
+        expect(
+            ctx.db.connection
+                .prepare<[], { count: number }>(
+                    "SELECT COUNT(*) AS count FROM clan_snapshots WHERE clan_tag = '#CLAN1';",
+                )
+                .get()?.count,
+        ).toBe(2);
+
+        // Advance past 24 hours -> daily retention cleanup runs again and prunes the now-expired snapshot (300)
+        clock.advance(DEFAULT_RETENTION_CLEANUP_INTERVAL_MS);
+        await waitForCondition(() => clock.pendingSleepCount() === 1);
+        expect(
+            ctx.db.connection
+                .prepare<[], { clan_points: number }>(
+                    "SELECT clan_points FROM clan_snapshots WHERE clan_tag = '#CLAN1' ORDER BY id ASC;",
+                )
+                .all(),
+        ).toEqual([{ clan_points: 350 }]);
+
+        controller.abort();
+        await runPromise;
+    });
+
+    it('logs DatabaseError from retention cleanup without crashing the synchronization loop', async () => {
+        const ctx = createTestContext();
+        ctx.seedTrackedClan('#CLAN1');
+
+        const clock = new FakeClock(1_800_000_000_000);
+        const { logger, error } = createMockLogger();
+
+        let cleanupAttempts = 0;
+        const flakyClansRepo: TrackedClansReader = {
+            getTrackedClans: () => ctx.clansRepo.getTrackedClans(),
+            deleteExpiredClanSnapshots: () => {
+                cleanupAttempts += 1;
+                throw new DatabaseError('disk I/O error', { sqliteCode: 'SQLITE_IOERR' });
+            },
+        };
+
+        const synced: string[] = [];
+        const service = new CallbackSyncService('ClanInfoService', (tag) => {
+            synced.push(tag);
+            return createSyncSuccess('ClanInfoService', tag);
+        });
+
+        const manager = new ClanManager(
+            [service],
+            flakyClansRepo,
+            ctx.syncOutageRepo,
+            ctx.transactionManager,
+            ctx.recorder,
+            { clock, logger },
+        );
+
+        const controller = new AbortController();
+        const runPromise = manager.syncAll(controller.signal);
+
+        await waitForCondition(() => synced.length === 1 && clock.pendingSleepCount() === 1);
+        expect(cleanupAttempts).toBe(1);
+        expect(error).toHaveBeenCalledTimes(1);
+
+        // Next sync cycle still succeeds cleanly
+        clock.advance(DEFAULT_SYNC_CYCLE_INTERVAL_MS);
+        await waitForCondition(() => synced.length === 2 && clock.pendingSleepCount() === 1);
 
         controller.abort();
         await runPromise;

@@ -1,5 +1,6 @@
 import { SystemClock, type Clock } from '../common/clock.js';
 import { AbortError, DatabaseError, isAbortError } from '../common/errors.js';
+import { DEFAULT_SNAPSHOT_RETENTION_DAYS } from '../config/configSchema.js';
 import type { ClansRepo } from '../database/repos/clansRepo.js';
 import type { SyncOutageRepo } from '../database/repos/syncOutageRepo.js';
 import { RetryPolicy } from '../database/retryPolicy.js';
@@ -14,8 +15,18 @@ export const DEFAULT_SYNC_CYCLE_INTERVAL_MS = 15 * 60 * 1000;
 export const DEFAULT_CLAN_LOAD_RETRY_DELAY_MS = 30 * 1000;
 export const DEFAULT_SYNC_MAX_ATTEMPTS = 3;
 export const DEFAULT_SYNC_RETRY_DELAY_MS = 2 * 1000;
+export const DEFAULT_RETENTION_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const SECONDS_PER_DAY = 24 * 60 * 60;
 
-export type TrackedClansReader = Pick<ClansRepo, 'getTrackedClans'>;
+export type TrackedClansReader = Pick<ClansRepo, 'getTrackedClans'> &
+    Partial<Pick<ClansRepo, 'deleteExpiredClanSnapshots' | 'deleteExpiredPlayerSnapshots'>>;
+
+export interface RetentionCleanupResult {
+    readonly cutoffTimestamp: number;
+    readonly deletedClanSnapshots: number;
+    readonly deletedPlayerSnapshots: number;
+    readonly deletedSyncOutages: number;
+}
 
 export interface WakeableClanManager {
     notify(): void;
@@ -26,6 +37,8 @@ export interface ClanManagerOptions {
     readonly clock?: Clock;
     readonly cycleIntervalMs?: number;
     readonly clanLoadRetryDelayMs?: number;
+    readonly snapshotRetentionDays?: number;
+    readonly retentionCleanupIntervalMs?: number;
     readonly logger?: Logger;
 }
 
@@ -41,6 +54,18 @@ function createDefaultSyncRetryPolicy(): RetryPolicy {
 function validateNonNegativeDuration(name: string, value: number): void {
     if (!Number.isFinite(value) || value < 0) {
         throw new RangeError(`ClanManager ${name} must be a non-negative finite number`);
+    }
+}
+
+function validatePositiveDuration(name: string, value: number): void {
+    if (!Number.isFinite(value) || value <= 0) {
+        throw new RangeError(`ClanManager ${name} must be a positive finite number`);
+    }
+}
+
+function validatePositiveInteger(name: string, value: number): void {
+    if (!Number.isInteger(value) || value < 1) {
+        throw new RangeError(`ClanManager ${name} must be a positive integer`);
     }
 }
 
@@ -75,9 +100,12 @@ export class ClanManager implements WakeableClanManager {
     private readonly clock: Clock;
     private readonly cycleIntervalMs: number;
     private readonly clanLoadRetryDelayMs: number;
+    private readonly snapshotRetentionDays: number;
+    private readonly retentionCleanupIntervalMs: number;
     private readonly logger?: Logger;
 
     private readonly nextDueByClan = new Map<string, number>();
+    private nextRetentionCleanupMs: number | undefined;
     private wakeRequested = false;
     private activeSleepController: AbortController | undefined;
 
@@ -92,9 +120,15 @@ export class ClanManager implements WakeableClanManager {
         const cycleIntervalMs = options.cycleIntervalMs ?? DEFAULT_SYNC_CYCLE_INTERVAL_MS;
         const clanLoadRetryDelayMs =
             options.clanLoadRetryDelayMs ?? DEFAULT_CLAN_LOAD_RETRY_DELAY_MS;
+        const snapshotRetentionDays =
+            options.snapshotRetentionDays ?? DEFAULT_SNAPSHOT_RETENTION_DAYS;
+        const retentionCleanupIntervalMs =
+            options.retentionCleanupIntervalMs ?? DEFAULT_RETENTION_CLEANUP_INTERVAL_MS;
 
         validateNonNegativeDuration('cycleIntervalMs', cycleIntervalMs);
         validateNonNegativeDuration('clanLoadRetryDelayMs', clanLoadRetryDelayMs);
+        validatePositiveInteger('snapshotRetentionDays', snapshotRetentionDays);
+        validatePositiveDuration('retentionCleanupIntervalMs', retentionCleanupIntervalMs);
 
         this.services = [...services];
         this.clansRepo = clansRepo;
@@ -105,9 +139,31 @@ export class ClanManager implements WakeableClanManager {
         this.clock = options.clock ?? new SystemClock();
         this.cycleIntervalMs = cycleIntervalMs;
         this.clanLoadRetryDelayMs = clanLoadRetryDelayMs;
+        this.snapshotRetentionDays = snapshotRetentionDays;
+        this.retentionCleanupIntervalMs = retentionCleanupIntervalMs;
         if (options.logger !== undefined) {
             this.logger = options.logger;
         }
+    }
+
+    runRetentionCleanup(nowMs: number = this.clock.nowMs()): RetentionCleanupResult {
+        const cutoffTimestamp =
+            Math.floor(nowMs / 1000) - this.snapshotRetentionDays * SECONDS_PER_DAY;
+
+        return this.transactionManager.retryInTransaction(() => {
+            const deletedClanSnapshots =
+                this.clansRepo.deleteExpiredClanSnapshots?.(cutoffTimestamp) ?? 0;
+            const deletedPlayerSnapshots =
+                this.clansRepo.deleteExpiredPlayerSnapshots?.(cutoffTimestamp) ?? 0;
+            const deletedSyncOutages = this.syncOutageRepo.deleteRecoveredBefore(cutoffTimestamp);
+
+            return {
+                cutoffTimestamp,
+                deletedClanSnapshots,
+                deletedPlayerSnapshots,
+                deletedSyncOutages,
+            };
+        });
     }
 
     notify(): void {
@@ -165,6 +221,9 @@ export class ClanManager implements WakeableClanManager {
 
             const dueClans = [...newDueClans, ...existingDueClans];
 
+            let cycleCancelled = false;
+            let wokeMidCycle = false;
+
             if (dueClans.length > 0) {
                 this.logger?.info(
                     {
@@ -173,31 +232,34 @@ export class ClanManager implements WakeableClanManager {
                     },
                     '[Manager] Starting synchronization cycle',
                 );
-            }
 
-            let cycleCancelled = false;
-            let wokeMidCycle = false;
+                try {
+                    this.beginServicesSyncCycle();
 
-            for (const clanTag of dueClans) {
-                if (signal?.aborted) {
-                    break;
-                }
+                    for (const clanTag of dueClans) {
+                        if (signal?.aborted) {
+                            break;
+                        }
 
-                const scheduledDueMs = this.nextDueByClan.get(clanTag) ?? loopNowMs;
-                cycleCancelled = await this.syncClan(clanTag, signal);
-                if (cycleCancelled || signal?.aborted) {
-                    break;
-                }
+                        const scheduledDueMs = this.nextDueByClan.get(clanTag) ?? loopNowMs;
+                        cycleCancelled = await this.syncClan(clanTag, signal);
+                        if (cycleCancelled || signal?.aborted) {
+                            break;
+                        }
 
-                const finishedNowMs = this.clock.nowMs();
-                this.nextDueByClan.set(
-                    clanTag,
-                    computeNextDueMs(scheduledDueMs, finishedNowMs, this.cycleIntervalMs),
-                );
+                        const finishedNowMs = this.clock.nowMs();
+                        this.nextDueByClan.set(
+                            clanTag,
+                            computeNextDueMs(scheduledDueMs, finishedNowMs, this.cycleIntervalMs),
+                        );
 
-                if (this.isWakeRequested()) {
-                    wokeMidCycle = true;
-                    break;
+                        if (this.isWakeRequested()) {
+                            wokeMidCycle = true;
+                            break;
+                        }
+                    }
+                } finally {
+                    this.endServicesSyncCycle();
                 }
             }
 
@@ -207,6 +269,12 @@ export class ClanManager implements WakeableClanManager {
 
             if (wokeMidCycle || this.isWakeRequested()) {
                 continue;
+            }
+
+            this.maybeRunRetentionCleanup(this.clock.nowMs());
+
+            if (signal?.aborted) {
+                break;
             }
 
             const sleepDurationMs = this.computeSleepDurationMs(targetClans, this.clock.nowMs());
@@ -228,6 +296,25 @@ export class ClanManager implements WakeableClanManager {
         }
 
         this.logger?.info('[Manager] Synchronization cycle stopped gracefully.');
+    }
+
+    private beginServicesSyncCycle(): void {
+        for (const service of this.services) {
+            service.beginSyncCycle?.();
+        }
+    }
+
+    private endServicesSyncCycle(): void {
+        for (const service of this.services) {
+            try {
+                service.endSyncCycle?.();
+            } catch (error: unknown) {
+                this.logger?.error(
+                    { err: error, service: service.getServiceName() },
+                    '[Manager] Failed to clean up service state at end of sync cycle',
+                );
+            }
+        }
     }
 
     private async syncClan(clanTag: string, signal?: AbortSignal): Promise<boolean> {
@@ -287,7 +374,63 @@ export class ClanManager implements WakeableClanManager {
         return false;
     }
 
+    private maybeRunRetentionCleanup(nowMs: number): void {
+        if (this.nextRetentionCleanupMs !== undefined && nowMs < this.nextRetentionCleanupMs) {
+            return;
+        }
+
+        try {
+            const result = this.runRetentionCleanup(nowMs);
+            this.nextRetentionCleanupMs = nowMs + this.retentionCleanupIntervalMs;
+
+            const totalDeleted =
+                result.deletedClanSnapshots +
+                result.deletedPlayerSnapshots +
+                result.deletedSyncOutages;
+
+            if (totalDeleted > 0) {
+                this.logger?.info(
+                    {
+                        snapshotRetentionDays: this.snapshotRetentionDays,
+                        cutoffTimestamp: result.cutoffTimestamp,
+                        deletedClanSnapshots: result.deletedClanSnapshots,
+                        deletedPlayerSnapshots: result.deletedPlayerSnapshots,
+                        deletedSyncOutages: result.deletedSyncOutages,
+                    },
+                    '[Manager] Snapshot retention cleanup completed',
+                );
+            } else {
+                this.logger?.debug(
+                    {
+                        snapshotRetentionDays: this.snapshotRetentionDays,
+                        cutoffTimestamp: result.cutoffTimestamp,
+                    },
+                    '[Manager] Snapshot retention cleanup completed with no expired rows',
+                );
+            }
+        } catch (error: unknown) {
+            this.logger?.error(
+                { err: error, snapshotRetentionDays: this.snapshotRetentionDays },
+                '[Manager] Failed to run snapshot retention cleanup',
+            );
+            const retryDelayMs = Math.min(
+                this.retentionCleanupIntervalMs,
+                Math.max(this.cycleIntervalMs, this.clanLoadRetryDelayMs),
+            );
+            this.nextRetentionCleanupMs = nowMs + retryDelayMs;
+        }
+    }
+
     private computeSleepDurationMs(targetClans: readonly string[], nowMs: number): number {
+        const baseSleepMs = this.computeClanSleepDurationMs(targetClans, nowMs);
+        if (this.nextRetentionCleanupMs === undefined) {
+            return baseSleepMs;
+        }
+        const untilRetentionMs = Math.max(0, this.nextRetentionCleanupMs - nowMs);
+        return Math.min(baseSleepMs, untilRetentionMs);
+    }
+
+    private computeClanSleepDurationMs(targetClans: readonly string[], nowMs: number): number {
         if (targetClans.length === 0) {
             return this.cycleIntervalMs;
         }

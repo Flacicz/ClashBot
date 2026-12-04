@@ -525,6 +525,12 @@ export function makeTimezoneAllSelectKeyboard(
     };
 }
 
+export function makeGuidesUnavailableKeyboard(): InlineKeyboardMarkup {
+    return {
+        inline_keyboard: [[MAIN_MENU_BUTTON]],
+    };
+}
+
 export function makeGuideNavigationKeyboard(
     townHall: number,
     armyId: string,
@@ -565,6 +571,8 @@ export function makeTownHallListKeyboard(): InlineKeyboardMarkup {
             });
         }
     }
+
+    rows.push([MAIN_MENU_BUTTON]);
 
     return {
         inline_keyboard: rows,

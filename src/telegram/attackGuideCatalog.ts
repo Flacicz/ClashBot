@@ -129,9 +129,19 @@ function isAvailableForTownHall(guide: AttackGuide, townHall: number): boolean {
 
 export class AttackGuideCatalog {
     readonly #guides: readonly AttackGuide[];
+    readonly #available: boolean;
 
-    private constructor(guides: readonly AttackGuide[]) {
+    private constructor(guides: readonly AttackGuide[], available = true) {
         this.#guides = guides;
+        this.#available = available;
+    }
+
+    static unavailable(): AttackGuideCatalog {
+        return new AttackGuideCatalog([], false);
+    }
+
+    get isAvailable(): boolean {
+        return this.#available;
     }
 
     static fromJson(rawJson: unknown, sourceLabel = '<inline>'): AttackGuideCatalog {

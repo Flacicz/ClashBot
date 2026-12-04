@@ -74,6 +74,7 @@ function makeTestConfig(dbPath: string, overrides: Partial<AppConfig> = {}): App
         baseUrl: 'https://api.clashofclans.com/v1/',
         databasePath: dbPath,
         migrationPath: MIGRATIONS_PATH,
+        snapshotRetentionDays: 90,
         attackGuidesPath: ATTACK_GUIDES_PATH,
         maxTrackedClans: 20,
         supercellToken: 'test-supercell-token',
@@ -243,7 +244,7 @@ describe('Single-instance database lock in application lifecycle', () => {
             const migrations = verified
                 .prepare('SELECT COUNT(*) AS count FROM schema_migrations')
                 .get() as { count: number };
-            expect(migrations.count).toBe(16);
+            expect(migrations.count).toBe(17);
         } finally {
             verified.close();
         }
@@ -376,7 +377,7 @@ describe('Single-instance database lock in application lifecycle', () => {
         const { logger } = createBufferingLogger();
 
         const badConfig = makeTestConfig(dbPath, {
-            attackGuidesPath: path.join(path.dirname(dbPath), 'missing-attack-guides.json'),
+            migrationPath: path.join(path.dirname(dbPath), 'missing-migrations'),
         });
 
         await expect(

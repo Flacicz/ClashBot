@@ -16,6 +16,17 @@ import { BaseRepository, getNumber, getString } from './baseRepository.js';
 
 export type { ActiveRaidEligibleMember, ActiveRaidSnapshot, CompletedRaidSummary };
 
+export interface ExistingRaidObservation {
+    readonly raidId: number;
+    readonly state: string;
+    readonly isComplete: boolean;
+}
+
+export interface RaidAnalyticsWindow {
+    readonly periodStart: number;
+    readonly periodEnd: number;
+}
+
 export class RaidRepo extends BaseRepository {
     constructor(connectionOrDb: Database | SqliteConnection) {
         super(connectionOrDb, 'RaidRepo');
@@ -74,6 +85,33 @@ export class RaidRepo extends BaseRepository {
             isComplete,
             observedAt ?? null,
         );
+    }
+
+    getRaidObservationByStartTime(
+        clanTag: string,
+        startTime: number,
+    ): ExistingRaidObservation | null {
+        const sql = `
+            SELECT id, state, is_complete
+            FROM clan_raids
+            WHERE clan_tag = ?
+              AND start_time = ?;
+        `;
+
+        const row = this.queryOptional(
+            sql,
+            'load existing raid observation',
+            `clan_tag = ${clanTag}, start_time = ${String(startTime)}`,
+            (record): ExistingRaidObservation => ({
+                raidId: getNumber(record, 'id'),
+                state: getString(record, 'state'),
+                isComplete: getNumber(record, 'is_complete') === 1,
+            }),
+            clanTag,
+            startTime,
+        );
+
+        return row ?? null;
     }
 
     saveRaidPlayerSnapshots(
@@ -437,14 +475,18 @@ export class RaidRepo extends BaseRepository {
         );
     }
 
-    countSkippedIncompleteRaids(currentRaid: RaidReference, limit: number): number {
+    countSkippedIncompleteRaids(
+        currentRaid: RaidReference,
+        limit: number,
+        nowEpochSeconds?: number,
+    ): number {
         if (limit <= 0) {
             return 0;
         }
 
         const sql = `
             WITH current_raid AS (
-                SELECT id, clan_tag, start_time
+                SELECT id, clan_tag, start_time, end_time
                 FROM clan_raids
                 WHERE id = ?
             ),
@@ -477,10 +519,19 @@ export class RaidRepo extends BaseRepository {
               AND (r.is_complete = 0 OR r.state <> 'ended')
               AND r.start_time < cr.start_time
               AND (
+                  CASE
+                      WHEN ? IS NOT NULL THEN r.end_time <= ?
+                      WHEN cr.end_time > 0 THEN r.end_time <= cr.end_time
+                      ELSE 1
+                  END
+              )
+              AND (
                   wb.included_count < ?
                   OR r.start_time >= wb.oldest_included_start_time
               );
         `;
+
+        const cutoff = nowEpochSeconds ?? null;
 
         return this.queryOne(
             sql,
@@ -489,8 +540,61 @@ export class RaidRepo extends BaseRepository {
             (row): number => getNumber(row, 'skipped_count'),
             currentRaid.raidId,
             limit,
+            cutoff,
+            cutoff,
             limit,
         );
+    }
+
+    getRaidAnalyticsWindowBounds(
+        currentRaid: RaidReference,
+        limit: number,
+    ): RaidAnalyticsWindow | null {
+        if (limit <= 0) {
+            return null;
+        }
+
+        const sql = `
+            WITH current_raid AS (
+                SELECT id, clan_tag, start_time, end_time
+                FROM clan_raids
+                WHERE id = ?
+            ),
+            included_complete_raids AS (
+                SELECT r.start_time
+                FROM clan_raids AS r
+                JOIN current_raid AS cr
+                    ON cr.clan_tag = r.clan_tag
+                WHERE r.id <> cr.id
+                  AND r.state = 'ended'
+                  AND r.is_complete = 1
+                  AND r.start_time < cr.start_time
+                ORDER BY r.start_time DESC
+                LIMIT ?
+            )
+            SELECT
+                CASE
+                    WHEN (SELECT COUNT(*) FROM included_complete_raids) < ? THEN 0
+                    ELSE COALESCE((SELECT MIN(start_time) FROM included_complete_raids), 0)
+                END AS period_start,
+                cr.end_time AS period_end
+            FROM current_raid AS cr;
+        `;
+
+        const row = this.queryOptional(
+            sql,
+            'load raid analytics window bounds',
+            `current_raid_id = ${String(currentRaid.raidId)}, limit = ${String(limit)}`,
+            (record): RaidAnalyticsWindow => ({
+                periodStart: getNumber(record, 'period_start'),
+                periodEnd: getNumber(record, 'period_end'),
+            }),
+            currentRaid.raidId,
+            limit,
+            limit,
+        );
+
+        return row ?? null;
     }
 
     /**

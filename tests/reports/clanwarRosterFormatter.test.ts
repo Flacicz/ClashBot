@@ -10,6 +10,7 @@ import {
     Database,
     MigratorManager,
     RaidRepo,
+    SyncOutageRepo,
     TransactionManager,
     WarTypes,
     type ClanwarPlayerAttack,
@@ -940,5 +941,180 @@ describe('History completeness integration with SQLite repositories and formatte
         const report = formatter.format(event);
         expect(report).toContain('СРАВНЕНИЕ СО СРЕДНИМ ЗА 1 ПРЕДЫДУЩИЙ РЕЙД');
         expect(report).not.toContain('2 ПРЕДЫДУЩИХ РЕЙДА');
+        expect(report).toContain(
+            'ℹ️ Неполное покрытие истории: в периоде пропущен 1 неполный рейд (исключён из расчёта).',
+        );
+    });
+
+    it('detects overlapping sync_outages across ClanwarRosterFormatter, ClanwarComparisonFormatter, and RaidsComparisonFormatter while ignoring unrelated services or out-of-window outages', () => {
+        const { db, clansRepo, clanwarRepo, raidRepo } = createMigratedDb();
+        const syncOutageRepo = new SyncOutageRepo(db);
+
+        clansRepo.insertMinimalClan('#CLAN');
+        clansRepo.saveClan({
+            tag: '#CLAN',
+            name: 'Aurus',
+            description: '',
+            locationId: 0,
+            locationName: '',
+            chatLanguageId: 0,
+            chatLanguage: '',
+            isFamilyFriendly: false,
+        });
+        clansRepo.savePlayers([{ tag: '#P1', name: 'SteadyOne', clanTag: '#CLAN' }]);
+        db.exec(
+            "INSERT INTO clan_memberships (clan_tag, player_tag, joined_at, left_at) VALUES ('#CLAN', '#P1', 100, NULL);",
+        );
+
+        const saveRegularWar = (uid: string, prepTime: number) =>
+            clanwarRepo.saveCompleteClanwarData(
+                {
+                    warUID: uid,
+                    clanTag: '#CLAN',
+                    state: 'warEnded',
+                    warType: WarTypes.Regular,
+                    teamSize: 1,
+                    attacksPerMember: 2,
+                    preparationStartTime: prepTime,
+                    startTime: prepTime + 100,
+                    endTime: prepTime + 200,
+                    seasonId: null,
+                    roundNumber: null,
+                },
+                {
+                    home: {
+                        side: ClanType.Home,
+                        clanTag: '#CLAN',
+                        clanName: 'Aurus',
+                        clanLevel: 15,
+                        attacksCount: 2,
+                        stars: 3,
+                        destructionPercentage: 100,
+                    },
+                    opponent: {
+                        side: ClanType.Opponent,
+                        clanTag: `#OPP-${uid}`,
+                        clanName: `Opp-${uid}`,
+                        clanLevel: 15,
+                        attacksCount: 1,
+                        stars: 2,
+                        destructionPercentage: 80,
+                    },
+                },
+                [
+                    {
+                        attackerTag: '#P1',
+                        defenderTag: `#E-${uid}`,
+                        attackerClanTag: '#CLAN',
+                        defenderClanTag: `#OPP-${uid}`,
+                        attackerPosition: 1,
+                        defenderPosition: 1,
+                        stars: 3,
+                        destructionPercentage: 100,
+                        orderNum: 1,
+                        duration: 90,
+                    },
+                ],
+                {
+                    home: [
+                        {
+                            clanTag: '#CLAN',
+                            playerTag: '#P1',
+                            playerName: 'SteadyOne',
+                            townhallLevel: 16,
+                            mapPosition: 1,
+                        },
+                    ],
+                    opponent: [
+                        {
+                            clanTag: `#OPP-${uid}`,
+                            playerTag: `#E-${uid}`,
+                            playerName: 'Enemy',
+                            townhallLevel: 16,
+                            mapPosition: 1,
+                        },
+                    ],
+                },
+            );
+
+        // 5 complete regular wars -> full 4-previous window spans [1_000, 5_200]
+        saveRegularWar('w1', 1_000);
+        saveRegularWar('w2', 2_000);
+        saveRegularWar('w3', 3_000);
+        saveRegularWar('w4', 4_000);
+        const currentWarRef = saveRegularWar('w5', 5_000);
+
+        const insertOutage = db.connection.prepare(
+            `INSERT INTO sync_outages (clan_tag, service_name, failure_count, started_at, recovered_at)
+             VALUES (?, ?, 1, ?, ?);`,
+        );
+
+        // Out-of-window ClanwarService outage (before oldest included war w1 prep=1_000) -> ignored
+        insertOutage.run('#CLAN', 'ClanwarService', 500, 900);
+        // Overlapping RaidService outage in [1_000, 5_200] -> ignored by Clanwar formatters
+        insertOutage.run('#CLAN', 'RaidService', 3_100, 3_200);
+
+        const rosterFormatter = new ClanwarRosterFormatter(clansRepo, clanwarRepo, syncOutageRepo);
+        const warComparisonFormatter = new ClanwarComparisonFormatter(clanwarRepo, syncOutageRepo);
+        const warEvent: WarEndedEvent = {
+            type: APPLICATION_EVENT_TYPES.warEnded,
+            clanTag: '#CLAN',
+            warReference: currentWarRef,
+        };
+
+        // Clean window -> no coverage gap notes at all
+        expect(rosterFormatter.format(warEvent)).not.toContain('Неполное покрытие истории');
+        expect(warComparisonFormatter.format(warEvent)).not.toContain('Неполное покрытие истории');
+
+        // Insert overlapping ClanwarService outage inside [2_000, 5_200]
+        insertOutage.run('#CLAN', 'ClanwarService', 3_500, 3_900);
+
+        expect(rosterFormatter.format(warEvent)).toContain(
+            'ℹ️ Неполное покрытие истории: за период зафиксирован 1 сбой синхронизации КВ, часть войн могла не попасть в расчёт.',
+        );
+        expect(warComparisonFormatter.format(warEvent)).toContain(
+            'ℹ️ Неполное покрытие истории: за период зафиксирован 1 сбой синхронизации КВ, часть войн могла не попасть в расчёт.',
+        );
+
+        // RaidsComparisonFormatter with overlapping RaidService outage (3_100..3_200) inside raid window [2_000, 4_500]
+        raidRepo.saveRaid({
+            clanTag: '#CLAN',
+            startTime: 2_000,
+            endTime: 2_500,
+            state: 'ended',
+            totalLoot: 90_000,
+            raidsCompleted: 4,
+            totalAttacks: 25,
+            enemyDistrictsDestroyed: 20,
+            offensiveReward: 800,
+            defensiveReward: 200,
+        });
+        const currentRaidRef = raidRepo.saveRaid({
+            clanTag: '#CLAN',
+            startTime: 4_000,
+            endTime: 4_500,
+            state: 'ended',
+            totalLoot: 100_000,
+            raidsCompleted: 5,
+            totalAttacks: 30,
+            enemyDistrictsDestroyed: 25,
+            offensiveReward: 900,
+            defensiveReward: 220,
+        });
+
+        const raidComparisonFormatter = new RaidsComparisonFormatter(
+            clansRepo,
+            raidRepo,
+            syncOutageRepo,
+        );
+        const raidEvent: RaidsEndedEvent = {
+            type: APPLICATION_EVENT_TYPES.raidsEnded,
+            clanTag: '#CLAN',
+            raidReference: currentRaidRef,
+        };
+        const raidReport = raidComparisonFormatter.format(raidEvent);
+        expect(raidReport).toContain(
+            'ℹ️ Неполное покрытие истории: за период зафиксирован 1 сбой синхронизации рейдов, часть рейдов могла не попасть в расчёт.',
+        );
     });
 });

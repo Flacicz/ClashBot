@@ -90,7 +90,13 @@ function toPem(label: string, der: Buffer): string {
     return `-----BEGIN ${label}-----\n${lines.join('\n')}\n-----END ${label}-----\n`;
 }
 
+let cachedSelfSignedLoopbackCert: SelfSignedCert | undefined;
+
 export function createSelfSignedLoopbackCert(): SelfSignedCert {
+    if (cachedSelfSignedLoopbackCert !== undefined) {
+        return cachedSelfSignedLoopbackCert;
+    }
+
     const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
         modulusLength: 2048,
     });
@@ -136,5 +142,6 @@ export function createSelfSignedLoopbackCert(): SelfSignedCert {
     const keyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
     const certPem = toPem('CERTIFICATE', certificateDer);
 
-    return { key: keyPem, cert: certPem };
+    cachedSelfSignedLoopbackCert = { key: keyPem, cert: certPem };
+    return cachedSelfSignedLoopbackCert;
 }

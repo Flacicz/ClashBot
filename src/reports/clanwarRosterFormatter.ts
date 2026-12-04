@@ -14,6 +14,11 @@ import type {
 } from '../database/repos/clanwarRepo.js';
 import type { WarEndedEvent } from '../events/applicationEvents.js';
 import type { Player } from '../models/clan.js';
+import {
+    formatClanwarOutageCoverageGapNote,
+    type AnalyticsTimeWindow,
+    type SyncOutageCoverageReader,
+} from './coverageGapNote.js';
 import { formatFixedHalfToEven } from './numberFormat.js';
 
 export interface ActiveMembersReader {
@@ -22,7 +27,15 @@ export interface ActiveMembersReader {
 
 export interface ClanwarRosterReader {
     getPreviousClanwars(currentWar: ClanwarReference, limit: number): ClanwarReference[];
-    countSkippedIncompleteClanwars?(currentWar: ClanwarReference, limit: number): number;
+    countSkippedIncompleteClanwars?(
+        currentWar: ClanwarReference,
+        limit: number,
+        nowEpochSeconds?: number,
+    ): number;
+    getClanwarAnalyticsWindowBounds?(
+        currentWar: ClanwarReference,
+        limit: number,
+    ): AnalyticsTimeWindow | null;
     getHomeMemberTags(reference: ClanwarReference): string[];
     getHomeClanwarAttackResults(reference: ClanwarReference): ClanwarPlayerAttack[];
     getSlackersWithNoAttacks(reference: ClanwarReference): ClanwarSlacker[];
@@ -35,6 +48,7 @@ export interface ClanwarRosterFormatOptions {
 }
 
 const PREVIOUS_WARS_FOR_ROSTER = 4;
+const CLANWAR_SERVICE_NAME = 'ClanwarService';
 
 function isRisk(player: ClanwarRosterPlayerReport): boolean {
     return player.includedWars > 0 && player.warsWithoutAttacks > 0;
@@ -106,10 +120,18 @@ export class ClanwarRosterFormatter {
 
     readonly #clansRepo: ActiveMembersReader;
     readonly #clanwarRepo: ClanwarRosterReader;
+    readonly #syncOutageRepo?: SyncOutageCoverageReader;
 
-    constructor(clansRepo: ActiveMembersReader, clanwarRepo: ClanwarRosterReader) {
+    constructor(
+        clansRepo: ActiveMembersReader,
+        clanwarRepo: ClanwarRosterReader,
+        syncOutageRepo?: SyncOutageCoverageReader,
+    ) {
         this.#clansRepo = clansRepo;
         this.#clanwarRepo = clanwarRepo;
+        if (syncOutageRepo !== undefined) {
+            this.#syncOutageRepo = syncOutageRepo;
+        }
     }
 
     format(event: WarEndedEvent, options?: ClanwarRosterFormatOptions): string {
@@ -123,6 +145,22 @@ export class ClanwarRosterFormatter {
                 event.warReference,
                 PREVIOUS_WARS_FOR_ROSTER,
             ) ?? 0;
+
+        let overlappingOutagesCount = 0;
+        if (this.#syncOutageRepo !== undefined) {
+            const windowBounds = this.#clanwarRepo.getClanwarAnalyticsWindowBounds?.(
+                event.warReference,
+                PREVIOUS_WARS_FOR_ROSTER,
+            );
+            if (windowBounds !== undefined && windowBounds !== null) {
+                overlappingOutagesCount = this.#syncOutageRepo.countOverlappingOutages(
+                    event.clanTag,
+                    CLANWAR_SERVICE_NAME,
+                    windowBounds.periodStart,
+                    windowBounds.periodEnd,
+                );
+            }
+        }
         const currentMembership = this.#clansRepo.getActiveMembers(event.clanTag);
 
         const wars: ClanwarReference[] = [event.warReference, ...previousWars];
@@ -179,6 +217,7 @@ export class ClanwarRosterFormatter {
             warsCount: warMemberTags.length,
             players,
             skippedIncompleteWarsCount,
+            ...(overlappingOutagesCount > 0 ? { overlappingOutagesCount } : {}),
             mirrorRuleEnabled,
         });
     }
@@ -203,11 +242,16 @@ export class ClanwarRosterFormatter {
         }
 
         const skippedIncompleteWarsCount = reportData.skippedIncompleteWarsCount ?? 0;
+        const overlappingOutagesCount = reportData.overlappingOutagesCount ?? 0;
 
         let report = '📋 <b>НАДЁЖНОСТЬ СОСТАВА</b>\n';
         report += `Статистика за последние ${String(reportData.warsCount)} КВ\n`;
         if (skippedIncompleteWarsCount > 0) {
             report += `ℹ️ ${formatSkippedIncompleteWarsNote(skippedIncompleteWarsCount)}\n`;
+        }
+        const outageNote = formatClanwarOutageCoverageGapNote(overlappingOutagesCount);
+        if (outageNote.length > 0) {
+            report += `${outageNote}\n`;
         }
         report += '\n';
 

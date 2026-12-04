@@ -13,6 +13,7 @@ import {
     makeClanViewKeyboard,
     makeGuideListKeyboard,
     makeGuideNavigationKeyboard,
+    makeGuidesUnavailableKeyboard,
     makeHelpNavigationKeyboard,
     makeLinkInstructionsKeyboard,
     makeMirrorRuleToggleButton,
@@ -216,6 +217,7 @@ describe('Telegram inline keyboards', () => {
         expect(makeMyClansNavigationKeyboard()).toEqual(expected);
         expect(makeLinkInstructionsKeyboard()).toEqual(expected);
         expect(makeHelpNavigationKeyboard()).toEqual(expected);
+        expect(makeGuidesUnavailableKeyboard()).toEqual(expected);
     });
 
     it('builds clan unlink keyboard for each clan and appends main menu button', () => {
@@ -262,13 +264,13 @@ describe('Telegram inline keyboards', () => {
         });
     });
 
-    it('builds TH7-TH18 buttons in 4 rows of 3', () => {
+    it('builds TH7-TH18 buttons in 4 rows of 3 and appends main menu button', () => {
         const result = makeTownHallListKeyboard();
 
-        expect(result.inline_keyboard).toHaveLength(4);
+        expect(result.inline_keyboard).toHaveLength(5);
 
         let townHall = 7;
-        for (const row of result.inline_keyboard) {
+        for (const row of result.inline_keyboard.slice(0, 4)) {
             expect(row).toHaveLength(3);
             for (const button of row) {
                 expect(button).toEqual({
@@ -280,6 +282,17 @@ describe('Telegram inline keyboards', () => {
         }
 
         expect(townHall).toBe(19);
+        expect(result.inline_keyboard[4]).toEqual([
+            { text: '🏠 В главное меню', callback_data: 'menu:start' },
+        ]);
+
+        for (const row of result.inline_keyboard) {
+            for (const button of row) {
+                expect(Buffer.byteLength(button.callback_data, 'utf8')).toBeLessThanOrEqual(
+                    MAX_CALLBACK_DATA_BYTES,
+                );
+            }
+        }
     });
 
     it('builds strategy list keyboard with town hall and back button', () => {

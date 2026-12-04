@@ -84,6 +84,7 @@ function makeTestConfig(dbPath: string, overrides: Partial<AppConfig> = {}): App
         baseUrl: 'https://api.clashofclans.com/v1/',
         databasePath: dbPath,
         migrationPath: MIGRATIONS_PATH,
+        snapshotRetentionDays: 90,
         attackGuidesPath: ATTACK_GUIDES_PATH,
         maxTrackedClans: 20,
         supercellToken: 'test-supercell-token',
@@ -367,7 +368,7 @@ describe('ShutdownCoordinator and application lifecycle', () => {
 
         const cocApiClient = createAbortableCocClient(new FakeClock(), 10, closed);
         const badConfig = makeTestConfig(dbPath, {
-            attackGuidesPath: path.join(dbPath, 'missing-guides.json'),
+            migrationPath: path.join(path.dirname(dbPath), 'missing-migrations'),
         });
 
         const code = await main([], {

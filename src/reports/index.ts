@@ -26,6 +26,15 @@ export {
     type ClanwarViolationsFormatOptions,
     type ClanwarViolationsReader,
 } from './clanwarViolationsFormatter.js';
+export {
+    formatClanwarCoverageGapNote,
+    formatClanwarOutageCoverageGapNote,
+    formatRaidCoverageGapNote,
+    hasCoverageGap,
+    type AnalyticsTimeWindow,
+    type CoverageGapInfo,
+    type SyncOutageCoverageReader,
+} from './coverageGapNote.js';
 export { formatFixedHalfToEven } from './numberFormat.js';
 export { PlayerJoinedFormatter, type ClanNameReader } from './playerJoinedFormatter.js';
 export { PlayerLeftFormatter } from './playerLeftFormatter.js';

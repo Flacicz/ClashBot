@@ -39,7 +39,7 @@ import { ClanwarService } from '../services/clanwarService.js';
 import { RaidService } from '../services/raidService.js';
 import { type SyncService } from '../services/syncService.js';
 import { TelegramSubscriptionLifecycle } from '../services/telegramSubscriptionLifecycle.js';
-import { loadAttackGuideCatalog } from '../telegram/attackGuideCatalog.js';
+import { AttackGuideCatalog, loadAttackGuideCatalog } from '../telegram/attackGuideCatalog.js';
 import { TelegramBotService } from '../telegram/telegramBotService.js';
 import { ShutdownCoordinator } from './shutdownCoordinator.js';
 
@@ -49,6 +49,7 @@ export interface ClosableCocApiClient extends Pick<
     | 'getCompleteClanwarData'
     | 'getCompleteClanwarsLeagueData'
     | 'getCompleteRaidData'
+    | 'getCompleteRaidSeasons'
 > {
     close(): Promise<void>;
 }
@@ -115,7 +116,16 @@ export async function createApplication(
         new MigratorManager(db, transactions, { logger }).migrate(config.migrationPath);
         logger.info('[DB] Database migrations completed successfully');
 
-        const attackGuideCatalog = loadAttackGuideCatalog(config.attackGuidesPath);
+        let attackGuideCatalog: AttackGuideCatalog;
+        try {
+            attackGuideCatalog = loadAttackGuideCatalog(config.attackGuidesPath);
+        } catch (error: unknown) {
+            logger.error(
+                { err: error, attackGuidesPath: config.attackGuidesPath },
+                '[Telegram] Failed to load attack guides catalog; starting with guides unavailable',
+            );
+            attackGuideCatalog = AttackGuideCatalog.unavailable();
+        }
 
         const cocApiClient =
             options.cocApiClient ??
@@ -157,6 +167,7 @@ export async function createApplication(
             clanwarsLeagueRepo,
             raidRepo,
             subscriptionRepo,
+            syncOutageRepo,
             transactionManager: transactions,
             notificationWorker,
             logger,
@@ -180,19 +191,19 @@ export async function createApplication(
 
         const services: SyncService[] = [
             new ClanInfoService(clansRepo, cocApiClient, transactions, recorder, logger),
-            new ClanwarService(clanwarRepo, cocApiClient, transactions, recorder, clock, logger),
-            new RaidService(
-                clansRepo,
-                raidRepo,
+            new ClanwarLeagueService(
+                clanwarRepo,
+                clanwarsLeagueRepo,
                 cocApiClient,
                 transactions,
                 recorder,
                 clock,
                 logger,
             ),
-            new ClanwarLeagueService(
-                clanwarRepo,
-                clanwarsLeagueRepo,
+            new ClanwarService(clanwarRepo, cocApiClient, transactions, recorder, clock, logger),
+            new RaidService(
+                clansRepo,
+                raidRepo,
                 cocApiClient,
                 transactions,
                 recorder,
@@ -207,7 +218,12 @@ export async function createApplication(
             syncOutageRepo,
             transactions,
             recorder,
-            { clock, logger, ...options.clanManagerOptions },
+            {
+                clock,
+                logger,
+                snapshotRetentionDays: config.snapshotRetentionDays,
+                ...options.clanManagerOptions,
+            },
         );
 
         const telegramBotService: TelegramPollingService =
@@ -220,6 +236,7 @@ export async function createApplication(
                 clanwarsLeagueRepo,
                 raidRepo,
                 subscriptionRepo,
+                syncOutageRepo,
                 domainEventsRepo,
                 notificationRepo,
                 transactionManager: transactions,

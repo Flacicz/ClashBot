@@ -45,6 +45,7 @@ export interface ClanwarRosterReportData {
     readonly warsCount: number;
     readonly players: readonly ClanwarRosterPlayerReport[];
     readonly skippedIncompleteWarsCount?: number;
+    readonly overlappingOutagesCount?: number;
     readonly mirrorRuleEnabled?: boolean;
 }
 

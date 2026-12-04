@@ -31,4 +31,4 @@ status: accepted
 
 - Требуется новая SQL-миграция (`013+`) с обратной совместимостью существующих подписок (`players` → пресет «Игроки», `management` → пресет «Руководство»; при наличии обеих аудиторий на одной паре клан + назначение — объединение категорий).
 - `EventNotificationPolicy` и фиксация **получателей события** в `domain_event_destinations` переходят с бинарной проверки `audience` на проверку включённых категорий подписки при сохранении гарантий **поколений подписки** (`subscription_id`, см. [ADR-0005](0005-transactional-outbox-and-subscription-generations.md)).
-- До реализации миграции и изменений кода в `src/` актуальное поведение runtime остаётся описанным в [`docs/reports.md`](../reports.md) и [`docs/telegram.md`](../telegram.md).
+- **Реализация**: решение внедрено миграцией `016_subscription_presets_and_categories.sql` и отражено в [`docs/database.md`](../database.md), [`docs/reports.md`](../reports.md) и [`docs/telegram.md`](../telegram.md).

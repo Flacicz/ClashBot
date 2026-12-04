@@ -3,9 +3,13 @@ import type { ClansRepo } from '../database/repos/clansRepo.js';
 import type { ClanwarRepo } from '../database/repos/clanwarRepo.js';
 import type { ClanwarsLeagueRepo } from '../database/repos/clanwarsLeagueRepo.js';
 import type { PendingDomainEventDestination } from '../database/repos/domainEventsRepo.js';
-import type { NotificationRepo } from '../database/repos/notificationRepo.js';
+import {
+    SYNC_OUTAGE_RECOVERED_ERROR,
+    type NotificationRepo,
+} from '../database/repos/notificationRepo.js';
 import type { RaidRepo } from '../database/repos/raidRepo.js';
 import type { SubscriptionRepo } from '../database/repos/subscriptionRepo.js';
+import type { SyncOutageRepo } from '../database/repos/syncOutageRepo.js';
 import type { TransactionManager } from '../database/transactionManager.js';
 import {
     APPLICATION_EVENT_TYPES,
@@ -101,6 +105,7 @@ export interface NotificationServiceDependencies {
     readonly clanwarsLeagueRepo?: ClanwarsLeagueRepo;
     readonly raidRepo?: RaidRepo;
     readonly subscriptionRepo?: SubscriptionRepo;
+    readonly syncOutageRepo?: SyncOutageRepo;
     readonly transactionManager?: TransactionManager;
     readonly notificationWorker?: WakeableNotificationWorker;
     readonly playerJoinedFormatter?: EventFormatter<PlayerJoinedClanEvent>;
@@ -212,6 +217,7 @@ export class NotificationService implements DomainEventMaterializer {
             new RaidsComparisonFormatter(
                 requireDep(deps.clansRepo, 'clansRepo'),
                 requireDep(deps.raidRepo, 'raidRepo'),
+                deps.syncOutageRepo,
             );
         this.raidsViolationsFormatter =
             deps.raidsViolationsFormatter ??
@@ -224,12 +230,16 @@ export class NotificationService implements DomainEventMaterializer {
             new ClanwarViolationsFormatter(requireDep(deps.clanwarRepo, 'clanwarRepo'));
         this.clanwarComparisonFormatter =
             deps.clanwarComparisonFormatter ??
-            new ClanwarComparisonFormatter(requireDep(deps.clanwarRepo, 'clanwarRepo'));
+            new ClanwarComparisonFormatter(
+                requireDep(deps.clanwarRepo, 'clanwarRepo'),
+                deps.syncOutageRepo,
+            );
         this.clanwarRosterFormatter =
             deps.clanwarRosterFormatter ??
             new ClanwarRosterFormatter(
                 requireDep(deps.clansRepo, 'clansRepo'),
                 requireDep(deps.clanwarRepo, 'clanwarRepo'),
+                deps.syncOutageRepo,
             );
         this.clanwarsLeagueRoundEndedFormatter =
             deps.clanwarsLeagueRoundEndedFormatter ??
@@ -651,7 +661,37 @@ export class NotificationService implements DomainEventMaterializer {
             return;
         }
 
+        const reconciliation = this.notificationRepo.reconcileSyncRecoveryForDestination({
+            outageId: destination.eventId,
+            chatId: destination.chatId,
+            messageThreadId: destination.messageThreadId,
+            subscriptionId: destination.subscriptionId,
+        });
+
         const message = SystemAlertReportFormatter.formatRecoveryAlert(event);
+
+        if (reconciliation.suppressedRecovery) {
+            this.enqueueCancelledDomainEvent(
+                message,
+                destination,
+                NOTIFICATION_EVENT_TYPES.syncRecovery,
+                SYNC_OUTAGE_RECOVERED_ERROR,
+            );
+            this.logger?.info(
+                {
+                    clanTag: destination.clanTag,
+                    outageId: event.outageId,
+                    chatId: destination.chatId,
+                    messageThreadId: destination.messageThreadId,
+                    destinationId: destination.destinationId,
+                    cancelledFailureNotifications: reconciliation.cancelledFailureNotifications,
+                    cancelledFailureDestinations: reconciliation.cancelledFailureDestinations,
+                },
+                '[NotificationService] Cancelled SyncFailureEvent/SyncRecoveryEvent pair because failure was not delivered',
+            );
+            return;
+        }
+
         this.enqueueDomainEvent(message, destination, NOTIFICATION_EVENT_TYPES.syncRecovery);
     }
 
@@ -743,6 +783,53 @@ export class NotificationService implements DomainEventMaterializer {
         }
     }
 
+    private enqueueCancelledDomainEvent(
+        message: string,
+        destination: PendingDomainEventDestination,
+        eventType: NotificationEventType,
+        lastError: string,
+        expiresAt: number | null = null,
+    ): void {
+        const parts = splitHtmlMessage(message, {
+            maxVisibleLength: this.maxMessageLength,
+        });
+        const partCount = parts.length;
+
+        for (let index = 0; index < partCount; index += 1) {
+            const partText = parts[index];
+            if (partText === undefined) {
+                continue;
+            }
+            const partIndex = index + 1;
+            const inserted = this.notificationRepo.enqueueDomainEventCancelledIfAbsent(
+                partText,
+                destination.destinationId,
+                eventType,
+                destination.eventId,
+                destination.chatId,
+                destination.messageThreadId,
+                lastError,
+                partIndex,
+                partCount,
+                expiresAt,
+            );
+
+            if (!inserted) {
+                this.logger?.debug(
+                    {
+                        eventType,
+                        clanTag: destination.clanTag,
+                        chatId: destination.chatId,
+                        destinationId: destination.destinationId,
+                        partIndex,
+                        partCount,
+                    },
+                    '[NotificationService] Cancelled notification is already recorded',
+                );
+            }
+        }
+    }
+
     private enqueueToDestinations(
         clanTag: string,
         eventType: NotificationEventType,
@@ -766,6 +853,15 @@ export class NotificationService implements DomainEventMaterializer {
         try {
             transactionManager.retryInTransaction(() => {
                 for (const { subscriptionId, chatId, messageThreadId } of destinations) {
+                    const suppressSyncRecovery =
+                        eventType === NOTIFICATION_EVENT_TYPES.syncRecovery &&
+                        this.notificationRepo.reconcileSyncRecoveryForDestination({
+                            outageId: eventId,
+                            chatId,
+                            messageThreadId,
+                            subscriptionId,
+                        }).suppressedRecovery;
+
                     const parts =
                         staticParts ??
                         (() => {
@@ -787,16 +883,28 @@ export class NotificationService implements DomainEventMaterializer {
                             continue;
                         }
                         const partIndex = index + 1;
-                        const inserted = this.notificationRepo.enqueueIfAbsent(
-                            partText,
-                            eventType,
-                            eventId,
-                            chatId,
-                            messageThreadId,
-                            partIndex,
-                            partCount,
-                            expiresAt,
-                        );
+                        const inserted = suppressSyncRecovery
+                            ? this.notificationRepo.enqueueCancelledIfAbsent(
+                                  partText,
+                                  eventType,
+                                  eventId,
+                                  chatId,
+                                  messageThreadId,
+                                  SYNC_OUTAGE_RECOVERED_ERROR,
+                                  partIndex,
+                                  partCount,
+                                  expiresAt,
+                              )
+                            : this.notificationRepo.enqueueIfAbsent(
+                                  partText,
+                                  eventType,
+                                  eventId,
+                                  chatId,
+                                  messageThreadId,
+                                  partIndex,
+                                  partCount,
+                                  expiresAt,
+                              );
 
                         if (!inserted) {
                             this.logger?.debug(

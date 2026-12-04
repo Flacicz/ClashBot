@@ -76,6 +76,21 @@ const GET_LATEST_CWL_OBSERVED_AT_SQL = `
       AND war_type = 'cwl';
 `;
 
+const GET_COMPLETED_ROUND_NUMBERS_SQL = `
+    SELECT DISTINCT w.round_number
+    FROM wars AS w
+    JOIN cwl_seasons AS s
+        ON s.cwl_season_id = w.season_id
+    WHERE s.clan_tag = ?
+      AND s.season_id = ?
+      AND w.clan_tag = ?
+      AND w.war_type = 'cwl'
+      AND w.state = 'warEnded'
+      AND w.is_complete = 1
+      AND w.round_number IS NOT NULL
+      AND w.round_number > 0;
+`;
+
 export class ClanwarsLeagueRepo {
     private readonly source: Database | SqliteConnection;
 
@@ -255,6 +270,28 @@ export class ClanwarsLeagueRepo {
                 error,
                 `[ClanwarsLeagueRepo] Failed to load latest CWL observation timestamp (clan_tag = ${clanTag})`,
                 { clanTag },
+            );
+        }
+    }
+
+    getCompletedRoundNumbers(clanTag: string, seasonId: string): Set<number> {
+        try {
+            const rows = this.connection
+                .prepare<[string, string, string], { round_number: number }>(
+                    GET_COMPLETED_ROUND_NUMBERS_SQL,
+                )
+                .all(clanTag, seasonId, clanTag);
+
+            const completedRounds = new Set<number>();
+            for (const row of rows) {
+                completedRounds.add(row.round_number);
+            }
+            return completedRounds;
+        } catch (error: unknown) {
+            throw toDatabaseError(
+                error,
+                `[ClanwarsLeagueRepo] Failed to load completed CWL round numbers (clan_tag = ${clanTag}, season_id = ${seasonId})`,
+                { clanTag, seasonId },
             );
         }
     }

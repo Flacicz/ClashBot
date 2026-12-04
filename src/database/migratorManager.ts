@@ -10,10 +10,14 @@ import { type TransactionManager } from './transactionManager.js';
 
 export const LEGACY_REBUILD_MIGRATION_VERSION = '003_clan_info_schema_v1_to_v2.sql';
 export const SUBSCRIPTION_PRESETS_MIGRATION_VERSION = '016_subscription_presets_and_categories.sql';
+export const SQLITE_INTEGRITY_CONSTRAINTS_MIGRATION_VERSION =
+    '017_sqlite_integrity_constraints.sql';
+export const EXPECTED_LATEST_MIGRATION_VERSION = SQLITE_INTEGRITY_CONSTRAINTS_MIGRATION_VERSION;
 
 const FOREIGN_KEY_REBUILD_MIGRATIONS = new Set<string>([
     LEGACY_REBUILD_MIGRATION_VERSION,
     SUBSCRIPTION_PRESETS_MIGRATION_VERSION,
+    SQLITE_INTEGRITY_CONSTRAINTS_MIGRATION_VERSION,
 ]);
 
 interface ForeignKeyViolationRow {
@@ -25,6 +29,12 @@ interface ForeignKeyViolationRow {
 
 export interface MigratorManagerOptions {
     readonly logger?: Logger;
+    /**
+     * Expected latest/required migration filename that must exist in the migrations directory.
+     * Defaults to {@link EXPECTED_LATEST_MIGRATION_VERSION}.
+     * Override with a custom filename or `null` only in isolated tests using synthetic or partial directories.
+     */
+    readonly requiredMigrationVersion?: string | null;
 }
 
 function compareLexicographically(left: string, right: string): number {
@@ -41,6 +51,7 @@ export class MigratorManager {
     private readonly db: Database;
     private readonly transactionManager: TransactionManager;
     private readonly logger?: Logger;
+    private readonly requiredMigrationVersion: string | null;
 
     constructor(
         db: Database,
@@ -54,8 +65,20 @@ export class MigratorManager {
             );
         }
 
+        const requiredMigrationVersion =
+            options.requiredMigrationVersion === undefined
+                ? EXPECTED_LATEST_MIGRATION_VERSION
+                : options.requiredMigrationVersion;
+        if (requiredMigrationVersion !== null && requiredMigrationVersion.trim().length === 0) {
+            throw new DatabaseError(
+                '[MigratorManager] requiredMigrationVersion must be a non-empty migration filename or null',
+                { sqliteCode: 'SQLITE_MISUSE' },
+            );
+        }
+
         this.db = db;
         this.transactionManager = transactionManager;
+        this.requiredMigrationVersion = requiredMigrationVersion;
         if (options.logger !== undefined) {
             this.logger = options.logger;
         }
@@ -87,10 +110,77 @@ export class MigratorManager {
             }
         }
 
+        if (filenames.length === 0) {
+            throw new DatabaseError(
+                `[MigratorManager] Migrations directory '${migrationsPath}' contains no .sql migration files`,
+                { context: { migrationsPath } },
+            );
+        }
+
         filenames.sort(compareLexicographically);
+
+        const availableVersions = new Set(filenames);
+        this.assertRequiredMigrationPresent(migrationsPath, availableVersions);
+        this.assertNoUnknownAppliedMigrations(migrationsPath, availableVersions);
 
         for (const filename of filenames) {
             this.applyMigrationIfNeeded(filename, path.join(migrationsPath, filename));
+        }
+    }
+
+    private assertRequiredMigrationPresent(
+        migrationsPath: string,
+        availableVersions: ReadonlySet<string>,
+    ): void {
+        if (this.requiredMigrationVersion === null) {
+            return;
+        }
+        if (!availableVersions.has(this.requiredMigrationVersion)) {
+            throw new DatabaseError(
+                `[MigratorManager] Migrations directory '${migrationsPath}' is missing required migration '${this.requiredMigrationVersion}'`,
+                {
+                    context: {
+                        migrationsPath,
+                        requiredMigrationVersion: this.requiredMigrationVersion,
+                        availableCount: availableVersions.size,
+                    },
+                },
+            );
+        }
+    }
+
+    private assertNoUnknownAppliedMigrations(
+        migrationsPath: string,
+        availableVersions: ReadonlySet<string>,
+    ): void {
+        const appliedVersions = this.getAppliedVersions();
+        const unknownVersions = appliedVersions.filter(
+            (version) => !availableVersions.has(version),
+        );
+        if (unknownVersions.length > 0) {
+            throw new DatabaseError(
+                `[MigratorManager] Database contains applied migration version(s) missing from '${migrationsPath}': ${unknownVersions.join(', ')}`,
+                {
+                    context: {
+                        migrationsPath,
+                        unknownVersions,
+                    },
+                },
+            );
+        }
+    }
+
+    private getAppliedVersions(): string[] {
+        try {
+            const rows = this.db.connection
+                .prepare<[], { version: string }>('SELECT DISTINCT version FROM schema_migrations;')
+                .all();
+            return rows.map((row) => row.version).sort(compareLexicographically);
+        } catch (error: unknown) {
+            throw toDatabaseError(
+                error,
+                '[MigratorManager] Failed to read applied migration versions',
+            );
         }
     }
 

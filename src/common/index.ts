@@ -9,6 +9,7 @@ export {
     formatCompactPlayerSection,
     formatFreshnessFooter,
     formatPercentRu1,
+    formatRelativeAgeRu,
     formatShortDate,
     formatShortDurationRu,
     formatTimeWithUtcOffset,

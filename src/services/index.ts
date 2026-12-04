@@ -6,10 +6,13 @@ export {
 export {
     ClanManager,
     DEFAULT_CLAN_LOAD_RETRY_DELAY_MS,
+    DEFAULT_RETENTION_CLEANUP_INTERVAL_MS,
     DEFAULT_SYNC_CYCLE_INTERVAL_MS,
     DEFAULT_SYNC_MAX_ATTEMPTS,
     DEFAULT_SYNC_RETRY_DELAY_MS,
+    SECONDS_PER_DAY,
     type ClanManagerOptions,
+    type RetentionCleanupResult,
     type TrackedClansReader,
     type WakeableClanManager,
 } from './clanManager.js';
@@ -19,7 +22,12 @@ export {
     type ClanwarLeagueApiClient,
 } from './clanwarLeagueService.js';
 export { CLANWAR_SERVICE_NAME, ClanwarService, type ClanwarApiClient } from './clanwarService.js';
-export { RAID_SERVICE_NAME, RaidService, type RaidApiClient } from './raidService.js';
+export {
+    RAID_ENDED_REPORT_FRESHNESS_WINDOW_SECONDS,
+    RAID_SERVICE_NAME,
+    RaidService,
+    type RaidApiClient,
+} from './raidService.js';
 export {
     DEFAULT_STARTED_REMINDER_GRACE_PERIOD_SECONDS,
     RAID_BASE_ATTACKS_PER_MEMBER,

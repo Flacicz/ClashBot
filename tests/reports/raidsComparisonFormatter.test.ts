@@ -86,9 +86,10 @@ function makeHistoricalAverages(raidsCount = 3): RaidHistoricalAverages {
 function makePerformance(
     trend: RaidPerformanceTrendValue,
     improvedMetrics = 2,
-    worsenedMetrics = 1,
-    unchangedMetrics = 0,
+    worsenedMetrics = 0,
+    unchangedMetrics = 1,
     totalMetrics = 3,
+    isSmallSample = false,
 ): RaidPerformanceComparison {
     return {
         trend,
@@ -99,6 +100,7 @@ function makePerformance(
         improvedMetricsRate: improvedMetrics / totalMetrics,
         worsenedMetricsRate: worsenedMetrics / totalMetrics,
         unchangedMetricsRate: unchangedMetrics / totalMetrics,
+        isSmallSample,
     };
 }
 
@@ -529,6 +531,13 @@ describe('RaidsComparisonFormatter (golden parity)', () => {
             const report = RaidsComparisonFormatter.buildReport(comparisonData);
             expect(report).toContain(testCase.expectedLabel);
             expect(report).toContain(`✅ Динамика лучше среднего ${testCase.expectedPeriod}\n`);
+            if (testCase.count < 3) {
+                expect(report).toContain(
+                    `ℹ️ Малая выборка: в истории меньше 3 завершённых рейдов (${String(testCase.count)} из 3), оценка предварительная.`,
+                );
+            } else {
+                expect(report).not.toContain('Малая выборка');
+            }
         }
     });
 
@@ -812,6 +821,91 @@ describe('RaidsComparisonFormatter (golden parity)', () => {
         const utcPlus14 = RaidsComparisonFormatter.buildReport(data, 14);
         expect(utcPlus14).toContain(
             'Последний рейд: 10.03.2024 (UTC+14)\nПредыдущий рейд: 02.03.2024 (UTC+14)',
+        );
+    });
+
+    it('matches golden snapshot: micro-fluctuations within significance thresholds stay unchanged with no small-sample warning for 3 raids', () => {
+        const makeBaselineRaid = (startTime: number): RaidComparisonStats =>
+            makeRaidStats(startTime, 1_000_000, 8, 100, 120, 40, 50, 24, 10, 35, 1_700, 600);
+
+        const currentRaid = makeRaidStats(
+            1_710_000_000,
+            1_019_700,
+            8,
+            99,
+            120,
+            41,
+            50,
+            25,
+            9,
+            36,
+            1_720,
+            610,
+        );
+        const prev1 = makeBaselineRaid(1_709_395_200);
+        const prev2 = makeBaselineRaid(1_708_790_400);
+        const prev3 = makeBaselineRaid(1_708_185_600);
+
+        const report3 = RaidsComparisonFormatter.buildReport({
+            ...buildRaidComparisonData(currentRaid, [prev1, prev2, prev3]),
+            clanTag: '#2J8PJ9VLG',
+            clanName: 'aurus',
+        });
+        expect(report3).not.toContain('Малая выборка');
+        expectMatchesGolden(report3, 'raidsComparison', 'micro-fluctuations-within-thresholds');
+
+        // Verify small-sample warning boundary for 1 and 2 previous raids
+        const report1 = RaidsComparisonFormatter.buildReport({
+            ...buildRaidComparisonData(currentRaid, [prev1]),
+            clanTag: '#2J8PJ9VLG',
+            clanName: 'aurus',
+        });
+        expect(report1).toContain(
+            'ℹ️ Малая выборка: в истории меньше 3 завершённых рейдов (1 из 3), оценка предварительная.',
+        );
+
+        const report2 = RaidsComparisonFormatter.buildReport({
+            ...buildRaidComparisonData(currentRaid, [prev1, prev2]),
+            clanTag: '#2J8PJ9VLG',
+            clanName: 'aurus',
+        });
+        expect(report2).toContain(
+            'ℹ️ Малая выборка: в истории меньше 3 завершённых рейдов (2 из 3), оценка предварительная.',
+        );
+    });
+
+    it('renders coverage gap notes for incomplete raids and overlapping sync outages without altering clean output', () => {
+        const base = makeFullComparisonData();
+        const cleanReport = RaidsComparisonFormatter.buildReport(base);
+        const zeroGapReport = RaidsComparisonFormatter.buildReport({
+            ...base,
+            coverageGap: { skippedIncompleteCount: 0, overlappingOutagesCount: 0 },
+        });
+        expect(zeroGapReport).toBe(cleanReport);
+        expect(cleanReport).not.toContain('Неполное покрытие истории');
+
+        const incompleteOnly = RaidsComparisonFormatter.buildReport({
+            ...base,
+            coverageGap: { skippedIncompleteCount: 1, overlappingOutagesCount: 0 },
+        });
+        expect(incompleteOnly).toContain(
+            'ℹ️ Неполное покрытие истории: в периоде пропущен 1 неполный рейд (исключён из расчёта).',
+        );
+
+        const outagesOnly = RaidsComparisonFormatter.buildReport({
+            ...base,
+            coverageGap: { skippedIncompleteCount: 0, overlappingOutagesCount: 5 },
+        });
+        expect(outagesOnly).toContain(
+            'ℹ️ Неполное покрытие истории: за период зафиксировано 5 сбоев синхронизации рейдов, часть рейдов могла не попасть в расчёт.',
+        );
+
+        const combined = RaidsComparisonFormatter.buildReport({
+            ...base,
+            coverageGap: { skippedIncompleteCount: 2, overlappingOutagesCount: 2 },
+        });
+        expect(combined).toContain(
+            'ℹ️ Неполное покрытие истории: в периоде пропущены 2 неполных рейда (исключены из расчёта); за период зафиксированы 2 сбоя синхронизации рейдов, часть рейдов могла не попасть в расчёт.',
         );
     });
 });

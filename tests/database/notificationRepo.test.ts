@@ -2,6 +2,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { FakeClock } from '../../src/common/clock.js';
 import { DatabaseError } from '../../src/common/errors.js';
 import {
     ClansRepo,
@@ -10,9 +11,11 @@ import {
     MigratorManager,
     NOTIFICATION_EXPIRED_ERROR,
     NotificationRepo,
+    SYNC_OUTAGE_RECOVERED_ERROR,
     SubscriptionRepo,
     TransactionManager,
 } from '../../src/database/index.js';
+import { NotificationWorker, type TelegramGateway } from '../../src/notifications/index.js';
 
 const REAL_MIGRATIONS_PATH = path.resolve(import.meta.dirname, '../../migrations');
 
@@ -24,8 +27,8 @@ function createMigratedDb(): Database {
     return db;
 }
 
-function mustExist<T>(value: T | undefined, label: string): T {
-    if (value === undefined) {
+function mustExist<T>(value: T | null | undefined, label: string): T {
+    if (value === undefined || value === null) {
         throw new Error(`Expected ${label} to be defined`);
     }
     return value;
@@ -581,17 +584,18 @@ describe('NotificationRepo', () => {
             false,
         );
 
-        // Initially only part 1 of each notification is eligible
+        // Initially only part 1 of each notification is eligible; round-robin selects one item
+        // per destination (chat_id, message_thread_id) first while preserving part 1..N ordering.
         const batch1 = repo.getPending(20);
         expect(batch1.map((n) => [n.eventType, n.partIndex, n.partCount])).toEqual([
             ['war_roster_reliability', 1, 3],
-            ['war_violations', 1, 1],
             ['war_ended', 1, 2],
+            ['war_violations', 1, 1],
         ]);
 
         const rosterPart1 = mustExist(batch1[0], 'rosterPart1');
-        const violations = mustExist(batch1[1], 'violations');
-        const legacyPart1 = mustExist(batch1[2], 'legacyPart1');
+        const legacyPart1 = mustExist(batch1[1], 'legacyPart1');
+        const violations = mustExist(batch1[2], 'violations');
 
         const nowTs = Math.floor(Date.now() / 1000);
 
@@ -1050,6 +1054,882 @@ describe('NotificationRepo', () => {
             attempts: 0,
             claimed_at: null,
             last_error: 'chat migrated duplicate',
+        });
+    });
+
+    it('lists failed notifications with summary statistics and supports id, eventType, chatId, and limit filters', () => {
+        const { db, clansRepo, subscriptionRepo, domainEventsRepo, repo } = setup();
+        clansRepo.insertMinimalClan('#CLAN1');
+        subscriptionRepo.saveTelegramChat(-1001, 0, 'Active Chat');
+        subscriptionRepo.saveTelegramChat(-1002, 0, 'Unlinked Chat');
+        subscriptionRepo.subscribeToChat(-1001, 0, '#CLAN1', 'all');
+        subscriptionRepo.subscribeToChat(-1002, 0, '#CLAN1', 'all');
+
+        const activeSubId = mustExist(
+            subscriptionRepo.getSubscriptionId(-1001, 0, '#CLAN1'),
+            'activeSubId',
+        );
+        const unlinkedSubId = mustExist(
+            subscriptionRepo.getSubscriptionId(-1002, 0, '#CLAN1'),
+            'unlinkedSubId',
+        );
+
+        const activeDest = createDestination(domainEventsRepo, 'f-1', activeSubId, -1001, 0);
+        const unlinkedDest = createDestination(domainEventsRepo, 'f-2', unlinkedSubId, -1002, 0);
+
+        const now = 1_700_000_000;
+        repo.enqueueDomainEventIfAbsent('War ended', activeDest, 'war_ended', 'f-1', -1001, 0);
+        repo.enqueueDomainEventIfAbsent(
+            'Expired reminder',
+            activeDest,
+            'war_reminder',
+            'f-1:one_hour_left',
+            -1001,
+            0,
+            1,
+            1,
+            now,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Active reminder',
+            activeDest,
+            'war_reminder',
+            'f-1:six_hours_left',
+            -1001,
+            0,
+            1,
+            1,
+            now + 600,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Unlinked report',
+            unlinkedDest,
+            'war_ended',
+            'f-2',
+            -1002,
+            0,
+        );
+
+        const allIds = db.connection
+            .prepare<[], { id: number }>('SELECT id FROM notifications ORDER BY id ASC;')
+            .all()
+            .map((r) => r.id);
+        for (const id of allIds) {
+            expect(repo.claimForSending(id, now - 100)).toBe(true);
+            expect(repo.markAsFailed(id, `failed-${String(id)}`)).toBe(true);
+        }
+
+        // Unlink -1002 after the notification failed
+        subscriptionRepo.unsubscribeFromChat(-1002, 0, '#CLAN1');
+
+        const fullReport = repo.getFailedNotifications({ limit: 2 }, now);
+        expect(fullReport.summary).toEqual({
+            totalFailed: 4,
+            eligibleForRequeue: 2,
+            skippedInactiveSubscription: 1,
+            skippedExpired: 1,
+            skippedBlockedByCancelledPart: 0,
+            byEventType: [
+                { eventType: 'war_ended', count: 2 },
+                { eventType: 'war_reminder', count: 2 },
+            ],
+        });
+        expect(fullReport.items).toHaveLength(2);
+        expect(fullReport.items[0]).toMatchObject({
+            eventType: 'war_ended',
+            clanTag: '#CLAN1',
+            chatId: -1001,
+            subscriptionActive: true,
+            isExpired: false,
+            canRequeue: true,
+            skipReason: null,
+        });
+        expect(fullReport.items[1]).toMatchObject({
+            eventType: 'war_reminder',
+            eventId: 'f-1:one_hour_left',
+            subscriptionActive: true,
+            isExpired: true,
+            canRequeue: false,
+            skipReason: 'expired',
+        });
+
+        const byChat = repo.getFailedNotifications({ chatId: -1002 }, now);
+        expect(byChat.summary.totalFailed).toBe(1);
+        expect(byChat.summary.skippedInactiveSubscription).toBe(1);
+        expect(byChat.items[0]?.skipReason).toBe('inactive_subscription');
+
+        const byEventType = repo.getFailedNotifications({ eventType: 'war_reminder' }, now);
+        expect(byEventType.summary.totalFailed).toBe(2);
+        expect(byEventType.summary.eligibleForRequeue).toBe(1);
+        expect(byEventType.summary.skippedExpired).toBe(1);
+
+        const targetId = mustExist(allIds[2], 'targetId');
+        const byId = repo.getFailedNotifications({ id: targetId }, now);
+        expect(byId.summary.totalFailed).toBe(1);
+        expect(byId.items.map((item) => item.id)).toEqual([targetId]);
+    });
+
+    it('safely requeues failed notifications while rejecting inactive/stale subscription generations, expired reminders, and non-failed rows', () => {
+        const { db, clansRepo, subscriptionRepo, domainEventsRepo, repo } = setup();
+        clansRepo.insertMinimalClan('#CLAN1');
+        subscriptionRepo.saveTelegramChat(-1001, 0, 'Relinked Chat');
+        subscriptionRepo.saveTelegramChat(-1002, 0, 'Cancelled Chat');
+        subscriptionRepo.subscribeToChat(-1001, 0, '#CLAN1', 'all');
+        subscriptionRepo.subscribeToChat(-1002, 0, '#CLAN1', 'all');
+
+        const oldGenSubId = mustExist(
+            subscriptionRepo.getSubscriptionId(-1001, 0, '#CLAN1'),
+            'oldGenSubId',
+        );
+        const cancelledSubId = mustExist(
+            subscriptionRepo.getSubscriptionId(-1002, 0, '#CLAN1'),
+            'cancelledSubId',
+        );
+
+        const oldGenDest = createDestination(domainEventsRepo, 'gen-old', oldGenSubId, -1001, 0);
+        const cancelledDest = createDestination(
+            domainEventsRepo,
+            'gen-cancel',
+            cancelledSubId,
+            -1002,
+            0,
+        );
+
+        const now = 1_700_000_000;
+        repo.enqueueDomainEventIfAbsent('Old gen', oldGenDest, 'war_ended', 'gen-old', -1001, 0);
+        repo.enqueueDomainEventIfAbsent(
+            'Cancelled sub',
+            cancelledDest,
+            'war_ended',
+            'gen-cancel',
+            -1002,
+            0,
+        );
+
+        // Unlink both, then re-link -1001 so it gets a NEW subscription_id generation
+        subscriptionRepo.unsubscribeFromChat(-1001, 0, '#CLAN1');
+        subscriptionRepo.unsubscribeFromChat(-1002, 0, '#CLAN1');
+        subscriptionRepo.saveTelegramChat(-1001, 0, 'Relinked Chat');
+        subscriptionRepo.subscribeToChat(-1001, 0, '#CLAN1', 'all');
+
+        const newGenSubId = mustExist(
+            subscriptionRepo.getSubscriptionId(-1001, 0, '#CLAN1'),
+            'newGenSubId',
+        );
+        expect(newGenSubId).toBeGreaterThan(oldGenSubId);
+
+        const newGenDest = createDestination(domainEventsRepo, 'gen-new', newGenSubId, -1001, 0);
+        repo.enqueueDomainEventIfAbsent(
+            'New gen report',
+            newGenDest,
+            'war_ended',
+            'gen-new',
+            -1001,
+            0,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Expired reminder',
+            newGenDest,
+            'war_reminder',
+            'gen-new:one_hour_left',
+            -1001,
+            0,
+            1,
+            1,
+            now,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Valid reminder',
+            newGenDest,
+            'war_reminder',
+            'gen-new:six_hours_left',
+            -1001,
+            0,
+            1,
+            1,
+            now + 1,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Already sent',
+            newGenDest,
+            'war_comparison',
+            'gen-new',
+            -1001,
+            0,
+        );
+
+        // Legacy notifications: one for active chat -1001, one for inactive chat -1002
+        repo.enqueueIfAbsent('Legacy active', 'raids_ended', 'leg-1', -1001, 0);
+        repo.enqueueIfAbsent('Legacy inactive', 'raids_ended', 'leg-2', -1002, 0);
+
+        const rowsByText = new Map<string, number>();
+        for (const row of db.connection
+            .prepare<[], { id: number; message_text: string }>(
+                'SELECT id, message_text FROM notifications;',
+            )
+            .all()) {
+            rowsByText.set(row.message_text, row.id);
+        }
+
+        const idOf = (text: string): number => mustExist(rowsByText.get(text), text);
+
+        // Mark "Already sent" as sent
+        expect(repo.claimForSending(idOf('Already sent'), now - 10)).toBe(true);
+        expect(repo.markAsSent(idOf('Already sent'))).toBe(true);
+
+        // Mark all others as failed after multiple attempts
+        for (const label of [
+            'Old gen',
+            'Cancelled sub',
+            'New gen report',
+            'Expired reminder',
+            'Valid reminder',
+            'Legacy active',
+            'Legacy inactive',
+        ]) {
+            const id = idOf(label);
+            expect(repo.claimForSending(id, now - 50)).toBe(true);
+            expect(repo.reschedule(id, now - 20, 'HTTP 502')).toBe(true);
+            expect(repo.claimForSending(id, now - 15)).toBe(true);
+            expect(repo.markAsFailed(id, 'HTTP 500')).toBe(true);
+        }
+
+        // Dry-run reports exact plan without modifying DB
+        const dryRunResult = repo.requeueFailed({ dryRun: true, nowEpochSeconds: now });
+        expect(dryRunResult.dryRun).toBe(true);
+        expect(dryRunResult.matchedCount).toBe(7);
+        expect(dryRunResult.eligibleCount).toBe(3);
+        expect(dryRunResult.requeuedCount).toBe(0);
+        expect(dryRunResult.requeuedIds).toEqual([]);
+        expect(dryRunResult.eligibleIds).toEqual([
+            idOf('New gen report'),
+            idOf('Valid reminder'),
+            idOf('Legacy active'),
+        ]);
+        expect(dryRunResult.skippedInactiveSubscription).toBe(3);
+        expect(dryRunResult.skippedExpired).toBe(1);
+        expect(dryRunResult.skippedBlockedByCancelledPart).toBe(0);
+
+        // Verify DB untouched after dry-run
+        const statusOf = (label: string) =>
+            db.connection
+                .prepare<
+                    [number],
+                    {
+                        status: string;
+                        attempts: number;
+                        next_attempt_at: number | null;
+                        claimed_at: number | null;
+                        last_error: string | null;
+                        sent_at: number | null;
+                    }
+                >(
+                    'SELECT status, attempts, next_attempt_at, claimed_at, last_error, sent_at FROM notifications WHERE id = ?;',
+                )
+                .get(idOf(label));
+
+        expect(statusOf('New gen report')?.status).toBe('failed');
+        expect(statusOf('New gen report')?.attempts).toBe(2);
+
+        // Real requeue
+        const realResult = repo.requeueFailed({ nowEpochSeconds: now });
+        expect(realResult.dryRun).toBe(false);
+        expect(realResult.requeuedCount).toBe(3);
+        expect(realResult.requeuedIds).toEqual([
+            idOf('New gen report'),
+            idOf('Valid reminder'),
+            idOf('Legacy active'),
+        ]);
+        expect(realResult.skippedInactiveSubscription).toBe(3);
+        expect(realResult.skippedExpired).toBe(1);
+
+        // Eligible rows reset cleanly to pending
+        for (const label of ['New gen report', 'Valid reminder', 'Legacy active']) {
+            expect(statusOf(label)).toEqual({
+                status: 'pending',
+                attempts: 0,
+                next_attempt_at: null,
+                claimed_at: null,
+                last_error: null,
+                sent_at: null,
+            });
+        }
+
+        // Refused rows stay failed
+        for (const label of ['Old gen', 'Cancelled sub', 'Expired reminder', 'Legacy inactive']) {
+            expect(statusOf(label)?.status).toBe('failed');
+        }
+        // Non-failed row untouched
+        expect(statusOf('Already sent')?.status).toBe('sent');
+        expect(
+            repo.requeueFailed({ id: idOf('Already sent'), nowEpochSeconds: now }).matchedCount,
+        ).toBe(0);
+
+        // Event deduplication history is preserved after requeue
+        expect(
+            repo.enqueueDomainEventIfAbsent(
+                'Duplicate after requeue',
+                newGenDest,
+                'war_ended',
+                'gen-new',
+                -1001,
+                0,
+            ),
+        ).toBe(false);
+        expect(repo.enqueueIfAbsent('Legacy dup', 'raids_ended', 'leg-1', -1001, 0)).toBe(false);
+
+        // Zero/negative limit is a safe no-op
+        expect(repo.requeueFailed({ limit: 0, nowEpochSeconds: now }).matchedCount).toBe(0);
+    });
+
+    it('requeues multi-part failed notifications consistently in part_index order and delivers remaining parts via NotificationWorker without duplicating sent parts', async () => {
+        const { db, clansRepo, subscriptionRepo, domainEventsRepo, repo } = setup();
+        clansRepo.insertMinimalClan('#CLAN1');
+        subscriptionRepo.saveTelegramChat(-1001, 0, 'Multi-part Chat');
+        subscriptionRepo.subscribeToChat(-1001, 0, '#CLAN1', 'all');
+        const subId = mustExist(subscriptionRepo.getSubscriptionId(-1001, 0, '#CLAN1'), 'subId');
+
+        const destId = createDestination(domainEventsRepo, 'mp-1', subId, -1001, 0);
+        repo.enqueueDomainEventIfAbsent('Part 1', destId, 'war_ended', 'mp-1', -1001, 0, 1, 3);
+        repo.enqueueDomainEventIfAbsent('Part 2', destId, 'war_ended', 'mp-1', -1001, 0, 2, 3);
+        repo.enqueueDomainEventIfAbsent('Part 3', destId, 'war_ended', 'mp-1', -1001, 0, 3, 3);
+
+        const now = 1_700_000_000;
+        const part1 = mustExist(repo.getPending(10, now)[0], 'part1');
+        expect(part1.partIndex).toBe(1);
+        expect(repo.claimForSending(part1.id, now)).toBe(true);
+        expect(repo.markAsSent(part1.id)).toBe(true);
+
+        const part2 = mustExist(repo.getPending(10, now)[0], 'part2');
+        expect(part2.partIndex).toBe(2);
+        expect(repo.claimForSending(part2.id, now + 1)).toBe(true);
+        // markAsFailed cascades part 3 from pending to failed
+        expect(repo.markAsFailed(part2.id, 'HTTP 503 Service Unavailable')).toBe(true);
+
+        const partRows = db.connection
+            .prepare<
+                [],
+                { id: number; part_index: number; status: string; last_error: string | null }
+            >(
+                'SELECT id, part_index, status, last_error FROM notifications ORDER BY part_index ASC;',
+            )
+            .all();
+        expect(partRows.map((r) => [r.part_index, r.status])).toEqual([
+            [1, 'sent'],
+            [2, 'failed'],
+            [3, 'failed'],
+        ]);
+        const part3Id = mustExist(partRows[2], 'part3Row').id;
+
+        // Targeting part 3 alone must automatically pull in failed earlier part 2 in part_index order
+        const dryRunFromPart3 = repo.requeueFailed({
+            id: part3Id,
+            dryRun: true,
+            nowEpochSeconds: now + 10,
+        });
+        expect(dryRunFromPart3.eligibleIds).toEqual([part2.id, part3Id]);
+        expect(dryRunFromPart3.expandedSiblingCount).toBe(1);
+
+        // Targeting part 2 with limit: 1 must also pull in failed trailing part 3 consistently
+        const requeueResult = repo.requeueFailed({
+            id: part2.id,
+            limit: 1,
+            nowEpochSeconds: now + 10,
+        });
+        expect(requeueResult.requeuedIds).toEqual([part2.id, part3Id]);
+        expect(requeueResult.expandedSiblingCount).toBe(1);
+
+        // Deliver through NotificationWorker after the outage is resolved
+        const sentTexts: string[] = [];
+        const gateway: TelegramGateway = {
+            sendMessage: (_chatId, text) => {
+                sentTexts.push(text);
+                return Promise.resolve();
+            },
+        };
+        const worker = new NotificationWorker({
+            notificationRepo: repo,
+            telegramGateway: gateway,
+            clock: new FakeClock((now + 20) * 1000),
+        });
+        await worker.processPending();
+
+        // Part 1 was never resent; parts 2 and 3 were delivered strictly in order
+        expect(sentTexts).toEqual(['Part 2', 'Part 3']);
+        const finalStatuses = db.connection
+            .prepare<[], { part_index: number; status: string }>(
+                'SELECT part_index, status FROM notifications ORDER BY part_index ASC;',
+            )
+            .all();
+        expect(finalStatuses).toEqual([
+            { part_index: 1, status: 'sent' },
+            { part_index: 2, status: 'sent' },
+            { part_index: 3, status: 'sent' },
+        ]);
+    });
+
+    it('refuses to requeue a failed multi-part notification when an earlier part is cancelled', () => {
+        const { db, clansRepo, subscriptionRepo, domainEventsRepo, repo } = setup();
+        clansRepo.insertMinimalClan('#CLAN1');
+        subscriptionRepo.saveTelegramChat(-1001, 0, 'Blocked Chat');
+        subscriptionRepo.subscribeToChat(-1001, 0, '#CLAN1', 'all');
+        const subId = mustExist(subscriptionRepo.getSubscriptionId(-1001, 0, '#CLAN1'), 'subId');
+
+        const destId = createDestination(domainEventsRepo, 'mp-cancel', subId, -1001, 0);
+        repo.enqueueDomainEventIfAbsent('Part 1', destId, 'war_ended', 'mp-cancel', -1001, 0, 1, 2);
+        repo.enqueueDomainEventIfAbsent('Part 2', destId, 'war_ended', 'mp-cancel', -1001, 0, 2, 2);
+
+        const rows = db.connection
+            .prepare<[], { id: number; part_index: number }>(
+                'SELECT id, part_index FROM notifications ORDER BY part_index ASC;',
+            )
+            .all();
+        const p1Id = mustExist(rows[0], 'p1').id;
+        const p2Id = mustExist(rows[1], 'p2').id;
+
+        db.connection
+            .prepare("UPDATE notifications SET status = 'cancelled' WHERE id = ?;")
+            .run(p1Id);
+        db.connection
+            .prepare("UPDATE notifications SET status = 'failed', last_error = 'err' WHERE id = ?;")
+            .run(p2Id);
+
+        const report = repo.getFailedNotifications({}, 1_700_000_000);
+        expect(report.summary.totalFailed).toBe(1);
+        expect(report.summary.skippedBlockedByCancelledPart).toBe(1);
+        expect(report.items[0]?.skipReason).toBe('blocked_by_cancelled_part');
+
+        const requeue = repo.requeueFailed({ nowEpochSeconds: 1_700_000_000 });
+        expect(requeue.requeuedCount).toBe(0);
+        expect(requeue.skippedBlockedByCancelledPart).toBe(1);
+        expect(requeue.skippedIds).toEqual([p2Id]);
+    });
+
+    it('selects pending notifications fairly round-robin across (chat_id, message_thread_id) destinations while preserving intra-destination FIFO and part_index order', () => {
+        const { db, repo } = setup();
+        const baseTs = 1_700_000_000;
+
+        // Backlog for chat -1001 thread 0 (including a 2-part message first, then 3 single-part messages)
+        repo.enqueueIfAbsent('A-mp-1', 'war_ended', 'a-mp', -1001, 0, 1, 2);
+        repo.enqueueIfAbsent('A-mp-2', 'war_ended', 'a-mp', -1001, 0, 2, 2);
+        repo.enqueueIfAbsent('A-2', 'PlayerJoinedClanEvent', 'a-2', -1001, 0);
+        repo.enqueueIfAbsent('A-3', 'PlayerJoinedClanEvent', 'a-3', -1001, 0);
+        repo.enqueueIfAbsent('A-4', 'PlayerJoinedClanEvent', 'a-4', -1001, 0);
+
+        // Two messages for another chat (-2002, thread 0)
+        repo.enqueueIfAbsent('B-1', 'PlayerJoinedClanEvent', 'b-1', -2002, 0);
+        repo.enqueueIfAbsent('B-2', 'PlayerJoinedClanEvent', 'b-2', -2002, 0);
+
+        // Two messages for a separate forum topic of chat -1001 (thread 7)
+        repo.enqueueIfAbsent('T-1', 'PlayerJoinedClanEvent', 't-1', -1001, 7);
+        repo.enqueueIfAbsent('T-2', 'PlayerJoinedClanEvent', 't-2', -1001, 7);
+
+        // Make timestamps explicit and deterministic so chat -1001 thread 0 is strictly oldest
+        db.connection
+            .prepare('UPDATE notifications SET created_at = ?, next_attempt_at = ?;')
+            .run(baseTs, baseTs);
+
+        // With limit=3, each of the 3 destinations gets exactly 1 slot in round 1
+        const round1 = repo.getPending(3, baseTs);
+        expect(round1.map((n) => n.messageText)).toEqual(['A-mp-1', 'B-1', 'T-1']);
+
+        // With limit=6, round 1 completes across all 3 destinations before round 2 begins;
+        // A-mp-2 remains blocked until A-mp-1 is sent.
+        const twoRounds = repo.getPending(6, baseTs);
+        expect(twoRounds.map((n) => n.messageText)).toEqual([
+            'A-mp-1',
+            'B-1',
+            'T-1',
+            'A-2',
+            'B-2',
+            'T-2',
+        ]);
+
+        // Once A-mp-1 is marked sent, A-mp-2 unlocks as rank 1 for (-1001, 0) ahead of A-2
+        const aMp1 = mustExist(round1[0], 'A-mp-1');
+        expect(repo.claimForSending(aMp1.id, baseTs)).toBe(true);
+        expect(repo.markAsSent(aMp1.id)).toBe(true);
+
+        const afterPart1 = repo.getPending(4, baseTs);
+        expect(afterPart1.map((n) => n.messageText)).toEqual(['A-mp-2', 'B-1', 'T-1', 'A-2']);
+    });
+
+    it('guards SyncRecoveryEvent in getPending and atomically cancels undelivered SyncFailureEvent/SyncRecoveryEvent pairs across pending, sending, failed, and unmaterialized states', () => {
+        const { db, domainEventsRepo, repo } = setup();
+        const now = 1_700_000_000;
+
+        // 1) Paired SyncFailureEvent in 'pending' (delayed retry backoff): SyncRecoveryEvent must not leak from getPending
+        repo.enqueueIfAbsent('Fail 10', 'SyncFailureEvent', '10', -1001, 0);
+        const fail10 = mustExist(repo.getPending(10, now)[0], 'fail10');
+        expect(repo.claimForSending(fail10.id, now)).toBe(true);
+        expect(repo.reschedule(fail10.id, now + 60, 'HTTP 503')).toBe(true);
+
+        repo.enqueueIfAbsent('Rec 10', 'SyncRecoveryEvent', '10', -1001, 0);
+        // Recovery MUST NOT be selected while failure is pending retry
+        expect(repo.getPending(10, now)).toEqual([]);
+
+        // Batch cancellation cancels BOTH failure and recovery
+        const batchResult1 = repo.cancelSupersededSyncOutagePairs();
+        expect(batchResult1).toEqual({
+            cancelledFailures: 1,
+            cancelledFailureDestinations: 0,
+            cancelledRecoveries: 1,
+        });
+        expect(repo.getPending(10, now + 120)).toEqual([]);
+
+        const outage10Rows = db.connection
+            .prepare<[string], { event_type: string; status: string; last_error: string | null }>(
+                'SELECT event_type, status, last_error FROM notifications WHERE event_id = ? ORDER BY id;',
+            )
+            .all('10');
+        expect(outage10Rows).toEqual([
+            {
+                event_type: 'SyncFailureEvent',
+                status: 'cancelled',
+                last_error: SYNC_OUTAGE_RECOVERED_ERROR,
+            },
+            {
+                event_type: 'SyncRecoveryEvent',
+                status: 'cancelled',
+                last_error: SYNC_OUTAGE_RECOVERED_ERROR,
+            },
+        ]);
+
+        // 2) Paired SyncFailureEvent in 'sending': reconcile cancels failure (clearing claimed_at) and suppresses recovery
+        repo.enqueueIfAbsent('Fail 11', 'SyncFailureEvent', '11', -1001, 0);
+        const fail11 = mustExist(repo.getPending(10, now)[0], 'fail11');
+        expect(repo.claimForSending(fail11.id, now)).toBe(true);
+
+        const rec11 = repo.reconcileSyncRecoveryForDestination({
+            outageId: '11',
+            chatId: -1001,
+            messageThreadId: 0,
+        });
+        expect(rec11).toEqual({
+            suppressedRecovery: true,
+            cancelledFailureNotifications: 1,
+            cancelledFailureDestinations: 0,
+        });
+
+        const fail11Row = db.connection
+            .prepare<
+                [number],
+                { status: string; claimed_at: number | null; last_error: string | null }
+            >('SELECT status, claimed_at, last_error FROM notifications WHERE id = ?;')
+            .get(fail11.id);
+        expect(fail11Row).toEqual({
+            status: 'cancelled',
+            claimed_at: null,
+            last_error: SYNC_OUTAGE_RECOVERED_ERROR,
+        });
+
+        // 3) Paired SyncFailureEvent in 'failed': reconcile cancels failure and suppresses recovery
+        repo.enqueueIfAbsent('Fail 12', 'SyncFailureEvent', '12', -1001, 0);
+        const fail12 = mustExist(repo.getPending(10, now)[0], 'fail12');
+        expect(repo.claimForSending(fail12.id, now)).toBe(true);
+        expect(repo.markAsFailed(fail12.id, 'HTTP 500 exhausted')).toBe(true);
+
+        const rec12 = repo.reconcileSyncRecoveryForDestination({
+            outageId: '12',
+            chatId: -1001,
+            messageThreadId: 0,
+        });
+        expect(rec12).toEqual({
+            suppressedRecovery: true,
+            cancelledFailureNotifications: 1,
+            cancelledFailureDestinations: 0,
+        });
+
+        // 4) Paired SyncFailureEvent still pending in domain_event_destinations (not yet materialized)
+        domainEventsRepo.appendEvent(
+            {
+                eventType: 'SyncFailureEvent',
+                eventId: '13',
+                payload: '{}',
+                payloadVersion: 1,
+                clanTag: '#CLAN1',
+            },
+            [{ chatId: -1001, messageThreadId: 0, category: 'system', subscriptionId: 77 }],
+        );
+        const rec13 = repo.reconcileSyncRecoveryForDestination({
+            outageId: '13',
+            chatId: -1001,
+            messageThreadId: 0,
+            subscriptionId: 77,
+        });
+        expect(rec13).toEqual({
+            suppressedRecovery: true,
+            cancelledFailureNotifications: 0,
+            cancelledFailureDestinations: 1,
+        });
+        expect(domainEventsRepo.getPendingDestinations(10, now)).toEqual([]);
+
+        // 5) Paired SyncFailureEvent already 'sent': recovery is NOT suppressed and is returned by getPending
+        repo.enqueueIfAbsent('Fail 14', 'SyncFailureEvent', '14', -1001, 0);
+        const fail14 = mustExist(repo.getPending(10, now)[0], 'fail14');
+        expect(repo.claimForSending(fail14.id, now)).toBe(true);
+        expect(repo.markAsSent(fail14.id)).toBe(true);
+
+        const rec14 = repo.reconcileSyncRecoveryForDestination({
+            outageId: '14',
+            chatId: -1001,
+            messageThreadId: 0,
+        });
+        expect(rec14).toEqual({
+            suppressedRecovery: false,
+            cancelledFailureNotifications: 0,
+            cancelledFailureDestinations: 0,
+        });
+        repo.enqueueIfAbsent('Rec 14', 'SyncRecoveryEvent', '14', -1001, 0);
+        expect(repo.getPending(10, now).map((n) => n.messageText)).toEqual(['Rec 14']);
+
+        // 6) Different destination or standalone SyncRecoveryEvent (e.g. upgraded C++ DB without SyncFailureEvent row)
+        repo.enqueueIfAbsent('Rec 15 standalone', 'SyncRecoveryEvent', '15', -2002, 5);
+        expect(repo.getPending(10, now).map((n) => n.messageText)).toEqual([
+            'Rec 14',
+            'Rec 15 standalone',
+        ]);
+    });
+
+    it('computes destination delivery health isolating forum topics, active subscriptions, expired and fresh pending notifications', () => {
+        const { db, clansRepo, subscriptionRepo, domainEventsRepo, repo } = setup();
+        const now = 1_750_000_000;
+        const chatId = -7400;
+        const topicA = 101;
+        const topicB = 202;
+
+        clansRepo.insertMinimalClan('#CLAN1');
+        clansRepo.insertMinimalClan('#CLAN2');
+        subscriptionRepo.saveTelegramChat(chatId, topicA, 'Forum Topic A');
+        subscriptionRepo.saveTelegramChat(chatId, topicB, 'Forum Topic B');
+        subscriptionRepo.subscribeToChat(chatId, topicA, '#CLAN1', 'management');
+        subscriptionRepo.subscribeToChat(chatId, topicA, '#CLAN2', 'management');
+        subscriptionRepo.subscribeToChat(chatId, topicB, '#CLAN1', 'management');
+
+        const activeSubA = mustExist(
+            subscriptionRepo.getSubscriptionId(chatId, topicA, '#CLAN1'),
+            'activeSubA',
+        );
+        const unlinkedSubA = mustExist(
+            subscriptionRepo.getSubscriptionId(chatId, topicA, '#CLAN2'),
+            'unlinkedSubA',
+        );
+        const activeSubB = mustExist(
+            subscriptionRepo.getSubscriptionId(chatId, topicB, '#CLAN1'),
+            'activeSubB',
+        );
+
+        // Initially healthy in both topics
+        expect(repo.getDestinationDeliveryHealth(chatId, topicA, now)).toEqual({
+            failedCount: 0,
+            delayedPendingCount: 0,
+        });
+        expect(repo.getDestinationDeliveryHealth(chatId, topicB, now)).toEqual({
+            failedCount: 0,
+            delayedPendingCount: 0,
+        });
+
+        // 1) Fresh pending notification (created 10s ago, attempts = 0, next_attempt_at <= now) -> NOT delayed
+        const freshDest = createDestination(
+            domainEventsRepo,
+            'evt-fresh',
+            activeSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Fresh',
+            freshDest,
+            'war_ended',
+            'evt-fresh',
+            chatId,
+            topicA,
+        );
+        db.connection
+            .prepare(
+                `UPDATE notifications SET created_at = ?, next_attempt_at = ? WHERE event_id = 'evt-fresh';`,
+            )
+            .run(now - 10, now - 10);
+
+        // 2) Sent and cancelled notifications -> ignored
+        const sentDest = createDestination(
+            domainEventsRepo,
+            'evt-sent',
+            activeSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventIfAbsent('Sent', sentDest, 'war_ended', 'evt-sent', chatId, topicA);
+        db.connection
+            .prepare(
+                `UPDATE notifications SET status = 'sent', sent_at = ? WHERE event_id = 'evt-sent';`,
+            )
+            .run(now - 5);
+        const cancelledDest = createDestination(
+            domainEventsRepo,
+            'evt-cancelled',
+            activeSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventCancelledIfAbsent(
+            'Cancelled',
+            cancelledDest,
+            'war_ended',
+            'evt-cancelled',
+            chatId,
+            topicA,
+            'expired',
+        );
+
+        // 3) Expired pending notification (created long ago, but expires_at <= now) -> ignored
+        const expiredDest = createDestination(
+            domainEventsRepo,
+            'evt-expired',
+            activeSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Expired reminder',
+            expiredDest,
+            'war_reminder',
+            'evt-expired',
+            chatId,
+            topicA,
+            1,
+            1,
+            now - 1,
+        );
+        db.connection
+            .prepare(
+                `UPDATE notifications SET created_at = ?, next_attempt_at = ? WHERE event_id = 'evt-expired';`,
+            )
+            .run(now - 600, now - 600);
+
+        expect(repo.getDestinationDeliveryHealth(chatId, topicA, now)).toEqual({
+            failedCount: 0,
+            delayedPendingCount: 0,
+        });
+
+        // 4) Failed notification on active subscription in topicA -> counted in failedCount
+        const failedDest = createDestination(
+            domainEventsRepo,
+            'evt-failed',
+            activeSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Failed',
+            failedDest,
+            'war_ended',
+            'evt-failed',
+            chatId,
+            topicA,
+        );
+        db.connection
+            .prepare(
+                `UPDATE notifications SET status = 'failed', attempts = 4, last_error = '400 bad request' WHERE event_id = 'evt-failed';`,
+            )
+            .run();
+
+        // 5) Delayed pending via retry backoff (attempts > 0) -> counted in delayedPendingCount
+        const retryDest = createDestination(
+            domainEventsRepo,
+            'evt-retry',
+            activeSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Retried',
+            retryDest,
+            'war_ended',
+            'evt-retry',
+            chatId,
+            topicA,
+        );
+        db.connection
+            .prepare(
+                `UPDATE notifications SET created_at = ?, next_attempt_at = ?, attempts = 1 WHERE event_id = 'evt-retry';`,
+            )
+            .run(now - 5, now + 30);
+
+        // 6) Delayed pending via age >= 5 min (created_at <= now - 300, attempts = 0) -> counted in delayedPendingCount
+        const oldPendingDest = createDestination(
+            domainEventsRepo,
+            'evt-old-pending',
+            activeSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Old pending',
+            oldPendingDest,
+            'war_ended',
+            'evt-old-pending',
+            chatId,
+            topicA,
+        );
+        db.connection
+            .prepare(
+                `UPDATE notifications SET created_at = ?, next_attempt_at = ? WHERE event_id = 'evt-old-pending';`,
+            )
+            .run(now - 300, now - 300);
+
+        // 7) Failed notification for an unlinked subscription generation in topicA -> ignored
+        const unlinkedFailedDest = createDestination(
+            domainEventsRepo,
+            'evt-unlinked-failed',
+            unlinkedSubA,
+            chatId,
+            topicA,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Unlinked failed',
+            unlinkedFailedDest,
+            'war_ended',
+            'evt-unlinked-failed',
+            chatId,
+            topicA,
+        );
+        db.connection
+            .prepare(
+                `UPDATE notifications SET status = 'failed', attempts = 4 WHERE event_id = 'evt-unlinked-failed';`,
+            )
+            .run();
+        subscriptionRepo.unsubscribeFromChat(chatId, topicA, '#CLAN2');
+
+        // 8) Failed notification in topicB -> isolated from topicA, counted only in topicB
+        const topicBFailedDest = createDestination(
+            domainEventsRepo,
+            'evt-topic-b-failed',
+            activeSubB,
+            chatId,
+            topicB,
+        );
+        repo.enqueueDomainEventIfAbsent(
+            'Topic B failed',
+            topicBFailedDest,
+            'war_ended',
+            'evt-topic-b-failed',
+            chatId,
+            topicB,
+        );
+        db.connection
+            .prepare(
+                `UPDATE notifications SET status = 'failed', attempts = 2 WHERE event_id = 'evt-topic-b-failed';`,
+            )
+            .run();
+
+        expect(repo.getDestinationDeliveryHealth(chatId, topicA, now)).toEqual({
+            failedCount: 1,
+            delayedPendingCount: 2,
+        });
+        expect(repo.getDestinationDeliveryHealth(chatId, topicB, now)).toEqual({
+            failedCount: 1,
+            delayedPendingCount: 0,
         });
     });
 });

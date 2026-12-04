@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
 
+import { STALE_DATA_WARNING_TEXT } from '../../src/common/compactPlayerList.js';
 import type { ClanSubscriptionSummary } from '../../src/database/index.js';
 import { getPresetCategories } from '../../src/models/subscription.js';
 import {
     CLANS_PAGE_SIZE,
     CLAN_TRACKING_STATUS_LABELS,
     formatClanButtonLabel,
+    formatClanCardFreshnessLines,
     formatClanCardText,
+    formatDeliveryHealthLine,
     formatMyClansListText,
     formatUnlinkConfirmText,
     formatUnlinkListText,
@@ -278,5 +281,99 @@ describe('myClans status resolution, pagination and formatting', () => {
             '✅ Dark Dragons (#2PPLQ)',
         );
         expect(formatClanButtonLabel('#999888', PENDING_CLAN_SYNC_NAME, '⏳')).toBe('⏳ #999888');
+    });
+
+    it('formats data freshness for all users consistently with /clan and gates delivery health by system category', () => {
+        const now = 1_750_000_000;
+
+        // Freshness helper edge cases
+        expect(formatClanCardFreshnessLines(null, now)).toEqual(['Обновлено: нет данных']);
+        expect(formatClanCardFreshnessLines(0, now)).toEqual(['Обновлено: нет данных']);
+        expect(formatClanCardFreshnessLines(now - 30, now)).toEqual([
+            'Обновлено: менее минуты назад',
+        ]);
+        expect(formatClanCardFreshnessLines(now - 12 * 60, now)).toEqual([
+            'Обновлено: 12 мин назад',
+        ]);
+        // Boundary: exactly 1 hour is not yet stale (strictly > 3600s, same as /clan)
+        expect(formatClanCardFreshnessLines(now - 3600, now)).toEqual(['Обновлено: 1 ч назад']);
+        expect(formatClanCardFreshnessLines(now - 3601, now)).toEqual([
+            'Обновлено: 1 ч назад',
+            STALE_DATA_WARNING_TEXT,
+        ]);
+        expect(formatClanCardFreshnessLines(now - (2 * 3600 + 15 * 60), now)).toEqual([
+            'Обновлено: 2 ч 15 мин назад',
+            STALE_DATA_WARNING_TEXT,
+        ]);
+        expect(formatClanCardFreshnessLines(now - 26 * 3600, now)).toEqual([
+            'Обновлено: 1 д 2 ч назад',
+            STALE_DATA_WARNING_TEXT,
+        ]);
+
+        // Delivery health helper edge cases
+        expect(formatDeliveryHealthLine({ failedCount: 0, delayedPendingCount: 0 })).toBe(
+            'Доставка: ✅ без ошибок',
+        );
+        expect(formatDeliveryHealthLine({ failedCount: 2, delayedPendingCount: 0 })).toBe(
+            'Доставка: ⚠️ ошибок доставки: 2',
+        );
+        expect(formatDeliveryHealthLine({ failedCount: 0, delayedPendingCount: 3 })).toBe(
+            'Доставка: ⚠️ в очереди с задержкой: 3',
+        );
+        expect(formatDeliveryHealthLine({ failedCount: 2, delayedPendingCount: 3 })).toBe(
+            'Доставка: ⚠️ ошибок доставки: 2, в очереди с задержкой: 3',
+        );
+
+        // Players preset (system = false): shows freshness, hides delivery health even if passed
+        const playersSummary = makeSummary({
+            categories: getPresetCategories('players'),
+        });
+        const playersCard = formatClanCardText(playersSummary, {
+            latestSnapshotCreatedAt: now - 7 * 60,
+            nowEpochSeconds: now,
+            deliveryHealth: { failedCount: 4, delayedPendingCount: 2 },
+        });
+        expect(playersCard).toContain('Обновлено: 7 мин назад');
+        expect(playersCard).not.toContain('Доставка:');
+        expect(playersCard).not.toContain('ошибок доставки');
+
+        // Management preset (system = true): shows freshness and clean delivery health
+        const managementSummary = makeSummary({
+            categories: getPresetCategories('management'),
+        });
+        const managementCleanCard = formatClanCardText(managementSummary, {
+            latestSnapshotCreatedAt: now - 7 * 60,
+            nowEpochSeconds: now,
+            deliveryHealth: { failedCount: 0, delayedPendingCount: 0 },
+        });
+        expect(managementCleanCard).toContain('Обновлено: 7 мин назад');
+        expect(managementCleanCard).toContain('Доставка: ✅ без ошибок');
+
+        // Custom categories with system = true: shows stale warning and delivery errors/delays
+        const customSystemSummary = makeSummary({
+            categories: {
+                summaries: false,
+                reminders: false,
+                roster: false,
+                discipline: false,
+                system: true,
+            },
+        });
+        const degradedCard = formatClanCardText(customSystemSummary, {
+            latestSnapshotCreatedAt: now - 90 * 60,
+            nowEpochSeconds: now,
+            deliveryHealth: { failedCount: 1, delayedPendingCount: 2 },
+        });
+        expect(degradedCard).toContain('Обновлено: 1 ч 30 мин назад');
+        expect(degradedCard).toContain(STALE_DATA_WARNING_TEXT);
+        expect(degradedCard).toContain('Доставка: ⚠️ ошибок доставки: 1, в очереди с задержкой: 2');
+
+        // Missing snapshot: shows "Обновлено: нет данных"
+        const noSnapshotCard = formatClanCardText(playersSummary, {
+            latestSnapshotCreatedAt: null,
+            nowEpochSeconds: now,
+        });
+        expect(noSnapshotCard).toContain('Обновлено: нет данных');
+        expect(noSnapshotCard).not.toContain('Доставка:');
     });
 });

@@ -15,6 +15,37 @@ import type {
 import { type Database, type SqliteConnection } from '../database.js';
 import { BaseRepository, getNumber, getString } from './baseRepository.js';
 
+interface ComparablePlayerSnapshot {
+    readonly role: string;
+    readonly townHallLevel: number;
+    readonly expLevel: number;
+    readonly clanRank: number;
+    readonly leagueId: number;
+    readonly builderBaseLeagueId: number;
+    readonly trophies: number;
+    readonly builderBaseTrophies: number;
+    readonly donations: number;
+    readonly donationsReceived: number;
+}
+
+function isSamePlayerSnapshot(
+    previous: ComparablePlayerSnapshot,
+    incoming: PlayerSnapshot,
+): boolean {
+    return (
+        previous.role === incoming.role &&
+        previous.townHallLevel === incoming.townHallLevel &&
+        previous.expLevel === incoming.expLevel &&
+        previous.clanRank === incoming.clanRank &&
+        previous.leagueId === incoming.leagueId &&
+        previous.builderBaseLeagueId === incoming.builderBaseLeagueId &&
+        previous.trophies === incoming.trophies &&
+        previous.builderBaseTrophies === incoming.builderBaseTrophies &&
+        previous.donations === incoming.donations &&
+        previous.donationsReceived === incoming.donationsReceived
+    );
+}
+
 export class ClansRepo extends BaseRepository {
     constructor(connectionOrDb: Database | SqliteConnection) {
         super(connectionOrDb, 'ClansRepo');
@@ -351,7 +382,66 @@ export class ClansRepo extends BaseRepository {
             return snapshotIds;
         }
 
-        const sql = `
+        const latestByClan = new Map<string, Map<string, ComparablePlayerSnapshot>>();
+        const loadLatestForClan = (clanTag: string): Map<string, ComparablePlayerSnapshot> => {
+            const cached = latestByClan.get(clanTag);
+            if (cached !== undefined) {
+                return cached;
+            }
+
+            const latestSql = `
+                SELECT
+                    ps.player_tag,
+                    ps.role,
+                    ps.th_level,
+                    ps.exp_level,
+                    ps.clan_rank,
+                    ps.league_id,
+                    ps.builder_base_league_id,
+                    ps.trophies,
+                    ps.builder_base_trophies,
+                    ps.donations,
+                    ps.donations_received
+                FROM player_snapshots ps
+                JOIN (
+                    SELECT
+                        player_tag,
+                        MAX(id) AS last_snapshot_id
+                    FROM player_snapshots
+                    WHERE clan_tag = ?
+                    GROUP BY player_tag
+                ) latest
+                    ON ps.id = latest.last_snapshot_id;
+            `;
+
+            const rows = this.query(
+                latestSql,
+                'load latest player snapshots for deduplication',
+                `clan_tag = ${clanTag}`,
+                (row): readonly [string, ComparablePlayerSnapshot] => [
+                    getString(row, 'player_tag'),
+                    {
+                        role: getString(row, 'role'),
+                        townHallLevel: getNumber(row, 'th_level'),
+                        expLevel: getNumber(row, 'exp_level'),
+                        clanRank: getNumber(row, 'clan_rank'),
+                        leagueId: getNumber(row, 'league_id'),
+                        builderBaseLeagueId: getNumber(row, 'builder_base_league_id'),
+                        trophies: getNumber(row, 'trophies'),
+                        builderBaseTrophies: getNumber(row, 'builder_base_trophies'),
+                        donations: getNumber(row, 'donations'),
+                        donationsReceived: getNumber(row, 'donations_received'),
+                    },
+                ],
+                clanTag,
+            );
+
+            const byPlayer = new Map<string, ComparablePlayerSnapshot>(rows);
+            latestByClan.set(clanTag, byPlayer);
+            return byPlayer;
+        };
+
+        const insertSql = `
             INSERT INTO player_snapshots (
                 player_tag, clan_tag, role, th_level, exp_level,
                 clan_rank, league_id, builder_base_league_id,
@@ -366,8 +456,14 @@ export class ClansRepo extends BaseRepository {
         `;
 
         for (const snapshot of playerSnapshots) {
+            const latestForClan = loadLatestForClan(snapshot.clanTag);
+            const previous = latestForClan.get(snapshot.playerTag);
+            if (previous !== undefined && isSamePlayerSnapshot(previous, snapshot)) {
+                continue;
+            }
+
             const snapshotId = this.queryOne(
-                sql,
+                insertSql,
                 'save player snapshot',
                 `clan_tag = ${snapshot.clanTag}, player_tag = ${snapshot.playerTag}`,
                 (row) => getNumber(row, 'id'),
@@ -386,9 +482,59 @@ export class ClansRepo extends BaseRepository {
             );
 
             snapshotIds.set(snapshot.playerTag, snapshotId);
+            latestForClan.set(snapshot.playerTag, {
+                role: snapshot.role,
+                townHallLevel: snapshot.townHallLevel,
+                expLevel: snapshot.expLevel,
+                clanRank: snapshot.clanRank,
+                leagueId: snapshot.leagueId,
+                builderBaseLeagueId: snapshot.builderBaseLeagueId,
+                trophies: snapshot.trophies,
+                builderBaseTrophies: snapshot.builderBaseTrophies,
+                donations: snapshot.donations,
+                donationsReceived: snapshot.donationsReceived,
+            });
         }
 
         return snapshotIds;
+    }
+
+    deleteExpiredClanSnapshots(cutoffTimestampSeconds: number): number {
+        const sql = `
+            DELETE FROM clan_snapshots
+            WHERE created_at < ?
+              AND id NOT IN (
+                  SELECT MAX(id)
+                  FROM clan_snapshots
+                  GROUP BY clan_tag
+              );
+        `;
+
+        return this.executeWithChanges(
+            sql,
+            'delete expired clan snapshots',
+            `cutoff = ${String(cutoffTimestampSeconds)}`,
+            cutoffTimestampSeconds,
+        );
+    }
+
+    deleteExpiredPlayerSnapshots(cutoffTimestampSeconds: number): number {
+        const sql = `
+            DELETE FROM player_snapshots
+            WHERE created_at < ?
+              AND id NOT IN (
+                  SELECT MAX(id)
+                  FROM player_snapshots
+                  GROUP BY player_tag, clan_tag
+              );
+        `;
+
+        return this.executeWithChanges(
+            sql,
+            'delete expired player snapshots',
+            `cutoff = ${String(cutoffTimestampSeconds)}`,
+            cutoffTimestampSeconds,
+        );
     }
 
     saveCompleteClanData(

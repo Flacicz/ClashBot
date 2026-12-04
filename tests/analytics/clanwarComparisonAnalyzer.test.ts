@@ -3,8 +3,12 @@ import { describe, expect, it } from 'vitest';
 import {
     buildComparisonData,
     calculateHistoricalAverages,
+    CLANWAR_SIGNIFICANCE_THRESHOLDS,
     ClanwarPerformanceTrend,
+    classifyClanwarMetricChange,
     compareWithHistoricalAverage,
+    MetricChangeDirection,
+    MIN_RELIABLE_SAMPLE_SIZE,
     type ClanwarHistoricalAverages,
 } from '../../src/analytics/index.js';
 import {
@@ -307,6 +311,7 @@ describe('clanwarComparisonAnalyzer.compareWithHistoricalAverage', () => {
             improvedMetricsRate: 1.0,
             worsenedMetricsRate: 0.0,
             unchangedMetricsRate: 0.0,
+            isSmallSample: false,
         });
     });
 
@@ -446,6 +451,7 @@ describe('clanwarComparisonAnalyzer.compareWithHistoricalAverage', () => {
             improvedMetricsRate: 2 / 3,
             worsenedMetricsRate: 1 / 3,
             unchangedMetricsRate: 0,
+            isSmallSample: false,
         });
 
         const prevWar = makeWarStats({
@@ -461,5 +467,165 @@ describe('clanwarComparisonAnalyzer.compareWithHistoricalAverage', () => {
         expect(dataDisabled.mirrorRuleEnabled).toBe(false);
         expect(dataDisabled.performanceComparison?.totalMetrics).toBe(3);
         expect(dataDisabled.performanceComparison?.trend).toBe(ClanwarPerformanceTrend.Better);
+        expect(dataDisabled.performanceComparison?.isSmallSample).toBe(true);
+    });
+
+    it('flags isSmallSample when historical sample size is below MIN_RELIABLE_SAMPLE_SIZE (3)', () => {
+        expect(MIN_RELIABLE_SAMPLE_SIZE).toBe(3);
+        const current = makeWarStats();
+
+        expect(
+            compareWithHistoricalAverage(current, makeHistoricalAverages({ warsCount: 1 }))
+                .isSmallSample,
+        ).toBe(true);
+        expect(
+            compareWithHistoricalAverage(current, makeHistoricalAverages({ warsCount: 2 }))
+                .isSmallSample,
+        ).toBe(true);
+        expect(
+            compareWithHistoricalAverage(current, makeHistoricalAverages({ warsCount: 3 }))
+                .isSmallSample,
+        ).toBe(false);
+        expect(
+            compareWithHistoricalAverage(current, makeHistoricalAverages({ warsCount: 4 }))
+                .isSmallSample,
+        ).toBe(false);
+
+        const prev = makeWarStats();
+        expect(buildComparisonData(current, [prev]).performanceComparison?.isSmallSample).toBe(
+            true,
+        );
+        expect(
+            buildComparisonData(current, [prev, prev]).performanceComparison?.isSmallSample,
+        ).toBe(true);
+        expect(
+            buildComparisonData(current, [prev, prev, prev]).performanceComparison?.isSmallSample,
+        ).toBe(false);
+    });
+
+    it('treats deviations within significance thresholds (inclusive) as unchanged and outside as improved/worsened', () => {
+        expect(CLANWAR_SIGNIFICANCE_THRESHOLDS).toEqual({
+            averageStarsPerAttack: 0.05,
+            averageDestructionPerAttack: 1.5,
+            playersWithoutAttacksRate: 0.02,
+            firstAttacksNotOnMirrorRate: 0.02,
+        });
+
+        // Exact boundary checks (including binary64 tricky values like 2.3 -> 2.35 and 0.3 -> 0.32)
+        expect(classifyClanwarMetricChange(2.3, 2.35, true, 0.05)).toBe(
+            MetricChangeDirection.Unchanged,
+        );
+        expect(classifyClanwarMetricChange(2.35, 2.3, true, 0.05)).toBe(
+            MetricChangeDirection.Unchanged,
+        );
+        expect(classifyClanwarMetricChange(2.3, 2.351, true, 0.05)).toBe(
+            MetricChangeDirection.Improved,
+        );
+        expect(classifyClanwarMetricChange(2.3, 2.249, true, 0.05)).toBe(
+            MetricChangeDirection.Worsened,
+        );
+
+        expect(classifyClanwarMetricChange(80.0, 81.5, true, 1.5)).toBe(
+            MetricChangeDirection.Unchanged,
+        );
+        expect(classifyClanwarMetricChange(80.0, 78.5, true, 1.5)).toBe(
+            MetricChangeDirection.Unchanged,
+        );
+        expect(classifyClanwarMetricChange(80.0, 81.51, true, 1.5)).toBe(
+            MetricChangeDirection.Improved,
+        );
+        expect(classifyClanwarMetricChange(80.0, 78.49, true, 1.5)).toBe(
+            MetricChangeDirection.Worsened,
+        );
+
+        expect(classifyClanwarMetricChange(0.3, 0.32, false, 0.02)).toBe(
+            MetricChangeDirection.Unchanged,
+        );
+        expect(classifyClanwarMetricChange(0.32, 0.3, false, 0.02)).toBe(
+            MetricChangeDirection.Unchanged,
+        );
+        expect(classifyClanwarMetricChange(0.3, 0.279, false, 0.02)).toBe(
+            MetricChangeDirection.Improved,
+        );
+        expect(classifyClanwarMetricChange(0.3, 0.321, false, 0.02)).toBe(
+            MetricChangeDirection.Worsened,
+        );
+
+        // Micro-fluctuations across all 4 metrics simultaneously => Similar (all 4 unchanged)
+        // Team size 50: 1/50 = 0.02, 2/50 = 0.04 (delta = +0.02); 5/48 = 0.104166... vs 0.12 (delta = -0.0158)
+        const currentMicro = makeWarStats({
+            teamSize: 50,
+            maxAttacks: 100,
+            attacksUsed: 96,
+            averageStarsPerAttack: 2.35, // +0.05 vs 2.30 => unchanged
+            averageDestructionPerAttack: 81.5, // +1.5 pp vs 80.0 => unchanged
+            disciplineStats: {
+                playersWithoutAttacks: 2, // 2/50 = 0.04 vs 0.02 => +0.02 => unchanged
+                playersWithOneAttack: 0,
+                firstAttacksNotOnMirror: 5, // 5/48 = 0.104167 vs 0.12 => -0.0158 => unchanged
+            },
+        });
+        const avgMicro = makeHistoricalAverages({
+            warsCount: 3,
+            averageStarsPerAttack: 2.3,
+            averageDestructionPerAttack: 80.0,
+            averagePlayersWithoutAttacksRate: 0.02,
+            averageFirstAttacksNotOnMirrorRate: 0.12,
+        });
+
+        expect(compareWithHistoricalAverage(currentMicro, avgMicro)).toEqual({
+            trend: ClanwarPerformanceTrend.Similar,
+            improvedMetrics: 0,
+            worsenedMetrics: 0,
+            unchangedMetrics: 4,
+            totalMetrics: 4,
+            improvedMetricsRate: 0,
+            worsenedMetricsRate: 0,
+            unchangedMetricsRate: 1,
+            isSmallSample: false,
+        });
+
+        // Just beyond each threshold in both directions
+        const currentSignificant = makeWarStats({
+            teamSize: 50,
+            maxAttacks: 100,
+            attacksUsed: 96,
+            averageStarsPerAttack: 2.36, // +0.06 > 0.05 => improved
+            averageDestructionPerAttack: 78.4, // -1.6 < -1.5 => worsened
+            disciplineStats: {
+                playersWithoutAttacks: 0, // 0.00 vs 0.021 => -0.021 => improved
+                playersWithOneAttack: 0,
+                firstAttacksNotOnMirror: 8, // 8/50 = 0.16 vs 0.12 => +0.04 => worsened
+            },
+        });
+        const avgSignificant = makeHistoricalAverages({
+            warsCount: 3,
+            averageStarsPerAttack: 2.3,
+            averageDestructionPerAttack: 80.0,
+            averagePlayersWithoutAttacksRate: 0.021,
+            averageFirstAttacksNotOnMirrorRate: 0.12,
+        });
+
+        const resSignificant = compareWithHistoricalAverage(currentSignificant, avgSignificant);
+        expect(resSignificant).toEqual({
+            trend: ClanwarPerformanceTrend.Similar,
+            improvedMetrics: 2,
+            worsenedMetrics: 2,
+            unchangedMetrics: 0,
+            totalMetrics: 4,
+            improvedMetricsRate: 0.5,
+            worsenedMetricsRate: 0.5,
+            unchangedMetricsRate: 0,
+            isSmallSample: false,
+        });
+
+        // With mirrorRuleEnabled=false, the worsened mirror metric is excluded => Better (2 improved, 1 worsened)
+        const resNoMirror = compareWithHistoricalAverage(currentSignificant, avgSignificant, {
+            mirrorRuleEnabled: false,
+        });
+        expect(resNoMirror.trend).toBe(ClanwarPerformanceTrend.Better);
+        expect(resNoMirror.improvedMetrics).toBe(2);
+        expect(resNoMirror.worsenedMetrics).toBe(1);
+        expect(resNoMirror.totalMetrics).toBe(3);
     });
 });

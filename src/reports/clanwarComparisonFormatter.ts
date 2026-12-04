@@ -1,6 +1,10 @@
 import {
     buildComparisonData,
+    CLANWAR_SIGNIFICANCE_THRESHOLDS,
     ClanwarPerformanceTrend,
+    classifyClanwarMetricChange,
+    MetricChangeDirection,
+    MIN_RELIABLE_SAMPLE_SIZE,
     type ClanwarComparisonData,
     type ClanwarComparisonOptions,
 } from '../analytics/clanwarComparisonAnalyzer.js';
@@ -12,14 +16,32 @@ import {
     type ClanwarWarStats,
 } from '../database/repos/clanwarRepo.js';
 import type { WarEndedEvent } from '../events/applicationEvents.js';
+import {
+    formatClanwarCoverageGapNote,
+    type AnalyticsTimeWindow,
+    type SyncOutageCoverageReader,
+} from './coverageGapNote.js';
 import { formatFixedHalfToEven } from './numberFormat.js';
 
 export interface ClanwarComparisonReader {
     getClanwarStats(reference: ClanwarReference): ClanwarWarStats;
     getPreviousClanwars(currentWar: ClanwarReference, limit: number): ClanwarReference[];
+    countSkippedIncompleteClanwars?(
+        currentWar: ClanwarReference,
+        limit: number,
+        nowEpochSeconds?: number,
+    ): number;
+    getClanwarAnalyticsWindowBounds?(
+        currentWar: ClanwarReference,
+        limit: number,
+    ): AnalyticsTimeWindow | null;
 }
 
+const CLANWAR_SERVICE_NAME = 'ClanwarService';
+
 const PREVIOUS_WARS_FOR_REPORT = 4;
+const ACTIVITY_RATE_SIGNIFICANCE_THRESHOLD =
+    CLANWAR_SIGNIFICANCE_THRESHOLDS.playersWithoutAttacksRate;
 
 function calculateRate(value: number, total: number): number {
     if (total <= 0) {
@@ -92,13 +114,16 @@ function formatMetricStatus(
     previousValue: number,
     currentValue: number,
     higherIsBetter: boolean,
+    threshold: number,
 ): string {
-    if (currentValue === previousValue) {
-        return '➖ без изменений';
+    switch (classifyClanwarMetricChange(previousValue, currentValue, higherIsBetter, threshold)) {
+        case MetricChangeDirection.Unchanged:
+            return '➖ без изменений';
+        case MetricChangeDirection.Improved:
+            return '✅ лучше';
+        case MetricChangeDirection.Worsened:
+            return '⚠️ хуже';
     }
-
-    const improved = higherIsBetter ? currentValue > previousValue : currentValue < previousValue;
-    return improved ? '✅ лучше' : '⚠️ хуже';
 }
 
 function formatRateComparison(
@@ -108,6 +133,7 @@ function formatRateComparison(
     previousDetails: string,
     currentDetails: string,
     higherIsBetter: boolean,
+    threshold: number,
     includeStatus = true,
 ): string {
     let line =
@@ -116,7 +142,7 @@ function formatRateComparison(
         ` (${formatRateDelta(previousRate, currentRate)}; ${previousDetails} → ${currentDetails}`;
 
     if (includeStatus) {
-        line += `; ${formatMetricStatus(previousRate, currentRate, higherIsBetter)}`;
+        line += `; ${formatMetricStatus(previousRate, currentRate, higherIsBetter, threshold)}`;
     }
 
     line += ')\n';
@@ -220,6 +246,7 @@ function formatDisciplineChange(
         String(previousWar.disciplineStats.playersWithoutAttacks),
         String(currentWar.disciplineStats.playersWithoutAttacks),
         false,
+        CLANWAR_SIGNIFICANCE_THRESHOLDS.playersWithoutAttacksRate,
     );
 
     if (mirrorRuleEnabled) {
@@ -238,6 +265,7 @@ function formatDisciplineChange(
             String(previousWar.disciplineStats.firstAttacksNotOnMirror),
             String(currentWar.disciplineStats.firstAttacksNotOnMirror),
             false,
+            CLANWAR_SIGNIFICANCE_THRESHOLDS.firstAttacksNotOnMirrorRate,
         );
     }
 
@@ -264,6 +292,7 @@ function formatSingleAttackActivity(
         String(previousWar.disciplineStats.playersWithOneAttack),
         String(currentWar.disciplineStats.playersWithOneAttack),
         false,
+        ACTIVITY_RATE_SIGNIFICANCE_THRESHOLD,
     );
 }
 
@@ -296,12 +325,15 @@ function formatHistoricalAveragesSection(
     let section = '';
     section += `${formatHistoricalAveragesLabel(average.warsCount)}\n`;
     section += 'Для долевых метрик изменение указано в процентных пунктах (п.п.).\n';
+    if (average.warsCount < MIN_RELIABLE_SAMPLE_SIZE) {
+        section += `ℹ️ Малая выборка: в истории меньше ${String(MIN_RELIABLE_SAMPLE_SIZE)} завершённых КВ (${String(average.warsCount)} из ${String(MIN_RELIABLE_SAMPLE_SIZE)}), оценка предварительная.\n`;
+    }
     section += '\n📌 Основные метрики:\n';
     section += '⭐ Средние звёзды за атаку:\n';
-    section += `${formatFixedHalfToEven(average.averageStarsPerAttack, 2)} → ${formatFixedHalfToEven(currentWar.averageStarsPerAttack, 2)} (${formatSignedDouble(currentWar.averageStarsPerAttack - average.averageStarsPerAttack)}; ${formatMetricStatus(average.averageStarsPerAttack, currentWar.averageStarsPerAttack, true)})\n`;
+    section += `${formatFixedHalfToEven(average.averageStarsPerAttack, 2)} → ${formatFixedHalfToEven(currentWar.averageStarsPerAttack, 2)} (${formatSignedDouble(currentWar.averageStarsPerAttack - average.averageStarsPerAttack)}; ${formatMetricStatus(average.averageStarsPerAttack, currentWar.averageStarsPerAttack, true, CLANWAR_SIGNIFICANCE_THRESHOLDS.averageStarsPerAttack)})\n`;
 
     section += '💥 Среднее разрушение за атаку:\n';
-    section += `${formatFixedHalfToEven(average.averageDestructionPerAttack, 2)}% → ${formatFixedHalfToEven(currentWar.averageDestructionPerAttack, 2)}% (${formatSignedPercentagePoints(currentWar.averageDestructionPerAttack - average.averageDestructionPerAttack)}; ${formatMetricStatus(average.averageDestructionPerAttack, currentWar.averageDestructionPerAttack, true)})\n`;
+    section += `${formatFixedHalfToEven(average.averageDestructionPerAttack, 2)}% → ${formatFixedHalfToEven(currentWar.averageDestructionPerAttack, 2)}% (${formatSignedPercentagePoints(currentWar.averageDestructionPerAttack - average.averageDestructionPerAttack)}; ${formatMetricStatus(average.averageDestructionPerAttack, currentWar.averageDestructionPerAttack, true, CLANWAR_SIGNIFICANCE_THRESHOLDS.averageDestructionPerAttack)})\n`;
 
     section += '\n🎯 Дисциплина:\n';
     section += formatRateComparison(
@@ -311,6 +343,7 @@ function formatHistoricalAveragesSection(
         formatFixedHalfToEven(average.averagePlayersWithoutAttacks, 1),
         String(currentWar.disciplineStats.playersWithoutAttacks),
         false,
+        CLANWAR_SIGNIFICANCE_THRESHOLDS.playersWithoutAttacksRate,
     );
 
     if (mirrorRuleEnabled) {
@@ -325,6 +358,7 @@ function formatHistoricalAveragesSection(
             formatFixedHalfToEven(average.averageFirstAttacksNotOnMirror, 1),
             String(currentWar.disciplineStats.firstAttacksNotOnMirror),
             false,
+            CLANWAR_SIGNIFICANCE_THRESHOLDS.firstAttacksNotOnMirrorRate,
         );
     }
 
@@ -337,6 +371,7 @@ function formatHistoricalAveragesSection(
         `${formatFixedHalfToEven(average.averageAttacksUsed, 1)}/${formatFixedHalfToEven(average.averageMaxAttacks, 1)}`,
         `${String(currentWar.attacksUsed)}/${String(currentWar.maxAttacks)}`,
         true,
+        ACTIVITY_RATE_SIGNIFICANCE_THRESHOLD,
     );
 
     section += formatRateComparison(
@@ -346,6 +381,7 @@ function formatHistoricalAveragesSection(
         formatFixedHalfToEven(average.averageMissedAttacks, 1),
         String(currentWar.maxAttacks - currentWar.attacksUsed),
         false,
+        ACTIVITY_RATE_SIGNIFICANCE_THRESHOLD,
     );
 
     section += formatRateComparison(
@@ -355,6 +391,7 @@ function formatHistoricalAveragesSection(
         formatFixedHalfToEven(average.averagePlayersWithOneAttack, 1),
         String(currentWar.disciplineStats.playersWithOneAttack),
         false,
+        ACTIVITY_RATE_SIGNIFICANCE_THRESHOLD,
     );
 
     return section;
@@ -394,9 +431,13 @@ export class ClanwarComparisonFormatter {
     static readonly EventType = 'war_comparison';
 
     readonly #clanwarRepo: ClanwarComparisonReader;
+    readonly #syncOutageRepo?: SyncOutageCoverageReader;
 
-    constructor(clanwarRepo: ClanwarComparisonReader) {
+    constructor(clanwarRepo: ClanwarComparisonReader, syncOutageRepo?: SyncOutageCoverageReader) {
         this.#clanwarRepo = clanwarRepo;
+        if (syncOutageRepo !== undefined) {
+            this.#syncOutageRepo = syncOutageRepo;
+        }
     }
 
     format(event: WarEndedEvent, options?: ClanwarComparisonFormatOptions): string {
@@ -406,11 +447,42 @@ export class ClanwarComparisonFormatter {
             PREVIOUS_WARS_FOR_REPORT,
         );
 
+        if (previousWarReferences.length === 0) {
+            return '';
+        }
+
         const previousWarStats = previousWarReferences.map((reference) =>
             this.#clanwarRepo.getClanwarStats(reference),
         );
 
-        const reportData = buildComparisonData(currentWarStats, previousWarStats, options);
+        const skippedIncompleteCount =
+            this.#clanwarRepo.countSkippedIncompleteClanwars?.(
+                event.warReference,
+                PREVIOUS_WARS_FOR_REPORT,
+            ) ?? 0;
+
+        let overlappingOutagesCount = 0;
+        if (this.#syncOutageRepo !== undefined) {
+            const windowBounds = this.#clanwarRepo.getClanwarAnalyticsWindowBounds?.(
+                event.warReference,
+                PREVIOUS_WARS_FOR_REPORT,
+            );
+            if (windowBounds !== undefined && windowBounds !== null) {
+                overlappingOutagesCount = this.#syncOutageRepo.countOverlappingOutages(
+                    event.clanTag,
+                    CLANWAR_SERVICE_NAME,
+                    windowBounds.periodStart,
+                    windowBounds.periodEnd,
+                );
+            }
+        }
+
+        const reportData: ClanwarComparisonData = {
+            ...buildComparisonData(currentWarStats, previousWarStats, options),
+            ...(skippedIncompleteCount > 0 || overlappingOutagesCount > 0
+                ? { coverageGap: { skippedIncompleteCount, overlappingOutagesCount } }
+                : {}),
+        };
         return ClanwarComparisonFormatter.buildReport(reportData);
     }
 
@@ -439,14 +511,19 @@ export class ClanwarComparisonFormatter {
 
         report += `Разница по звёздам: ${formatSignedInteger(previousStarDifference)} → ${formatSignedInteger(currentStarDifference)}\n\n`;
 
+        const coverageGapNote = formatClanwarCoverageGapNote(reportData.coverageGap);
+        if (coverageGapNote.length > 0) {
+            report += `${coverageGapNote}\n\n`;
+        }
+
         report += '📊 <b>СРАВНЕНИЕ С ПРЕДЫДУЩЕЙ ВОЙНОЙ</b>\n';
         report += 'Для долевых метрик изменение указано в процентных пунктах (п.п.).\n';
         report += '\n📌 Основные метрики:\n';
         report += '⭐ Средние звёзды за атаку:\n';
-        report += `${formatFixedHalfToEven(previousWar.averageStarsPerAttack, 2)} → ${formatFixedHalfToEven(currentWar.averageStarsPerAttack, 2)} (${formatSignedDouble(currentWar.averageStarsPerAttack - previousWar.averageStarsPerAttack)}; ${formatMetricStatus(previousWar.averageStarsPerAttack, currentWar.averageStarsPerAttack, true)})\n`;
+        report += `${formatFixedHalfToEven(previousWar.averageStarsPerAttack, 2)} → ${formatFixedHalfToEven(currentWar.averageStarsPerAttack, 2)} (${formatSignedDouble(currentWar.averageStarsPerAttack - previousWar.averageStarsPerAttack)}; ${formatMetricStatus(previousWar.averageStarsPerAttack, currentWar.averageStarsPerAttack, true, CLANWAR_SIGNIFICANCE_THRESHOLDS.averageStarsPerAttack)})\n`;
 
         report += '💥 Среднее разрушение за атаку:\n';
-        report += `${formatFixedHalfToEven(previousWar.averageDestructionPerAttack, 2)}% → ${formatFixedHalfToEven(currentWar.averageDestructionPerAttack, 2)}% (${formatSignedPercentagePoints(currentWar.averageDestructionPerAttack - previousWar.averageDestructionPerAttack)}; ${formatMetricStatus(previousWar.averageDestructionPerAttack, currentWar.averageDestructionPerAttack, true)})\n`;
+        report += `${formatFixedHalfToEven(previousWar.averageDestructionPerAttack, 2)}% → ${formatFixedHalfToEven(currentWar.averageDestructionPerAttack, 2)}% (${formatSignedPercentagePoints(currentWar.averageDestructionPerAttack - previousWar.averageDestructionPerAttack)}; ${formatMetricStatus(previousWar.averageDestructionPerAttack, currentWar.averageDestructionPerAttack, true, CLANWAR_SIGNIFICANCE_THRESHOLDS.averageDestructionPerAttack)})\n`;
 
         const previousAttackUsageRate = calculateRate(
             previousWar.attacksUsed,
@@ -473,6 +550,7 @@ export class ClanwarComparisonFormatter {
             `${String(previousWar.attacksUsed)}/${String(previousWar.maxAttacks)}`,
             `${String(currentWar.attacksUsed)}/${String(currentWar.maxAttacks)}`,
             true,
+            ACTIVITY_RATE_SIGNIFICANCE_THRESHOLD,
         );
 
         report += formatRateComparison(
@@ -482,6 +560,7 @@ export class ClanwarComparisonFormatter {
             String(previousWar.maxAttacks - previousWar.attacksUsed),
             String(currentWar.maxAttacks - currentWar.attacksUsed),
             false,
+            ACTIVITY_RATE_SIGNIFICANCE_THRESHOLD,
         );
         report += formatSingleAttackActivity(currentWar, previousWar);
 

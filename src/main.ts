@@ -2,6 +2,7 @@ import { loadConfigFromArgs } from './config/loadConfig.js';
 import { type AppConfig } from './config/configSchema.js';
 import { createLogger, type Logger } from './logging/logger.js';
 import { createApplication, type Application, type ApplicationOptions } from './app/application.js';
+import { runOutboxCli, type OutboxCliOptions } from './app/outboxCli.js';
 import { ShutdownCoordinator, type SignalSource } from './app/shutdownCoordinator.js';
 
 export interface MainDependencies {
@@ -14,17 +15,25 @@ export interface MainDependencies {
         options: ApplicationOptions,
     ) => Promise<Application>;
     readonly applicationOptions?: Omit<ApplicationOptions, 'logger' | 'coordinator'>;
+    readonly outboxCliOptions?: OutboxCliOptions;
 }
 
 export const EXIT_OK = 0;
 export const EXIT_FAILURE = 1;
 
 /**
- * Точка входа: `node dist/cli.js [config.json]`.
- * Возвращает код выхода процесса: 0 — штатная остановка, 1 — ошибка старта, авария цикла
- * или превышение бюджета остановки.
+ * Точка входа:
+ * - `node dist/cli.js [config.json]` — запуск бота;
+ * - `node dist/cli.js outbox <failed|requeue> [options]` — операционная работа с outbox.
+ *
+ * Возвращает код выхода процесса: 0 — штатное завершение, 1 — ошибка старта, авария цикла,
+ * превышение бюджета остановки или ошибка CLI-команды.
  */
 export async function main(argv: readonly string[], deps: MainDependencies = {}): Promise<number> {
+    if (argv[0] === 'outbox') {
+        return runOutboxCli(argv.slice(1), deps.outboxCliOptions);
+    }
+
     const logger = deps.logger ?? createLogger();
     const coordinator =
         deps.coordinator ??

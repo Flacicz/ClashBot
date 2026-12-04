@@ -1,6 +1,6 @@
 import path from 'node:path';
 
-import type { Context } from 'grammy';
+import { type Context, HttpError } from 'grammy';
 import type { ApiResponse, ChatMember, Update, UserFromGetMe } from 'grammy/types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -27,6 +27,8 @@ import {
     COMMAND_RATE_LIMIT_EXCEEDED_TEXT,
     type CommandRateLimiter,
     DEFERRED_SYNC_HINT_TEXT,
+    GUIDE_NOT_FOUND_TEXT,
+    GUIDES_UNAVAILABLE_TEXT,
     MAX_CALLBACK_DATA_BYTES,
     PENDING_CLAN_SYNC_NAME,
     PRIVATE_WAR_LOG_WARNING_TEXT,
@@ -35,7 +37,10 @@ import {
     TELEGRAM_BOT_COMMANDS,
     TELEGRAM_BOT_DESCRIPTION,
     TELEGRAM_BOT_SHORT_DESCRIPTION,
+    TEMPORARY_CALLBACK_ERROR_TEXT,
+    TEMPORARY_UPDATE_ERROR_TEXT,
     TelegramBotService,
+    type UpdateRetryOptions,
 } from '../../src/telegram/index.js';
 import { type LoopbackServer, startLoopbackServer } from '../api/helpers/loopbackServer.js';
 
@@ -82,6 +87,14 @@ interface FakeTelegramTransport {
         signal?: GrammyAbortSignal,
     ) => Promise<ApiResponse<unknown>>;
     editMessageTextResponder?: (
+        payload: Record<string, unknown>,
+        signal?: GrammyAbortSignal,
+    ) => Promise<ApiResponse<unknown>>;
+    sendMessageResponder?: (
+        payload: Record<string, unknown>,
+        signal?: GrammyAbortSignal,
+    ) => Promise<ApiResponse<unknown>>;
+    answerCallbackQueryResponder?: (
         payload: Record<string, unknown>,
         signal?: GrammyAbortSignal,
     ) => Promise<ApiResponse<unknown>>;
@@ -205,6 +218,12 @@ function createFakeTelegramTransport(db: Database): FakeTelegramTransport {
                 }
 
                 if (method === 'answerCallbackQuery') {
+                    if (transport.answerCallbackQueryResponder !== undefined) {
+                        return (await transport.answerCallbackQueryResponder(
+                            payloadRecord,
+                            signal,
+                        )) as ApiResponse<never>;
+                    }
                     if (transport.failAnswerCallbackQuery) {
                         return {
                             ok: false,
@@ -216,6 +235,12 @@ function createFakeTelegramTransport(db: Database): FakeTelegramTransport {
                 }
 
                 if (method === 'sendMessage') {
+                    if (transport.sendMessageResponder !== undefined) {
+                        return (await transport.sendMessageResponder(
+                            payloadRecord,
+                            signal,
+                        )) as ApiResponse<never>;
+                    }
                     if (transport.failSendMessage) {
                         return {
                             ok: false,
@@ -542,6 +567,7 @@ describe('TelegramBotService', () => {
 
     function createHarness(options?: {
         readonly skipBotInfo?: boolean;
+        readonly attackGuideCatalog?: AttackGuideCatalog;
         readonly pollingTimeoutSeconds?: number;
         readonly stopConfirmationTimeoutMs?: number;
         readonly cocApiClient?: ClanLookupApiClient;
@@ -551,6 +577,7 @@ describe('TelegramBotService', () => {
         readonly maxTrackedClans?: number;
         readonly commandRateLimiter?: CommandRateLimiter;
         readonly logger?: Logger;
+        readonly updateRetry?: UpdateRetryOptions;
     }): TestHarness {
         const db = new Database(':memory:');
         openDatabases.push(db);
@@ -568,7 +595,7 @@ describe('TelegramBotService', () => {
 
         const service = new TelegramBotService({
             telegramToken: 'test-bot-token',
-            attackGuideCatalog: createTestCatalog(),
+            attackGuideCatalog: options?.attackGuideCatalog ?? createTestCatalog(),
             clansRepo,
             subscriptionRepo,
             domainEventsRepo,
@@ -593,6 +620,7 @@ describe('TelegramBotService', () => {
             ...(options?.stopConfirmationTimeoutMs !== undefined
                 ? { stopConfirmationTimeoutMs: options.stopConfirmationTimeoutMs }
                 : {}),
+            ...(options?.updateRetry !== undefined ? { updateRetry: options.updateRetry } : {}),
             ...(options?.skipBotInfo ? {} : { botConfig: { botInfo: TEST_BOT_INFO } }),
         });
 
@@ -1534,6 +1562,7 @@ describe('TelegramBotService', () => {
 
             const { service, db, clansRepo, transactionManager, transport } = createHarness({
                 clanManager: { notify },
+                updateRetry: { baseDelayMs: 0 },
             });
             notify.mockImplementation(() => {
                 observedInTransaction.push(db.connection.inTransaction);
@@ -1562,10 +1591,10 @@ describe('TelegramBotService', () => {
             );
             expect(notify).not.toHaveBeenCalled();
 
-            // Failed DB transaction must not wake ClanManager
+            // Exhausted failed DB transaction must not wake ClanManager
             const txSpy = vi
                 .spyOn(transactionManager, 'retryInTransaction')
-                .mockImplementationOnce(() => {
+                .mockImplementation(() => {
                     throw new DatabaseError('sqlite busy', { sqliteCode: 'SQLITE_BUSY' });
                 });
             await service.bot.handleUpdate(
@@ -2571,6 +2600,213 @@ describe('TelegramBotService', () => {
             expect(subscriptionRepo.hasSubscription(chatId, topicA, '#2PP0Q')).toBe(false);
             expect(subscriptionRepo.hasSubscription(chatId, topicB, '#2PP0Q')).toBe(true);
             expect(clansRepo.getTrackedClans()).toContain('#2PP0Q');
+        });
+
+        it('shows data freshness to all users and delivery health only when system category is enabled, isolated by forum topic', async () => {
+            const nowSec = 1_750_000_000;
+            const clock = new FakeClock(nowSec * 1000);
+            const {
+                service,
+                transport,
+                db,
+                clansRepo,
+                subscriptionRepo,
+                domainEventsRepo,
+                notificationRepo,
+            } = createHarness({ clock });
+
+            const chatId = -7400;
+            const topicA = 101;
+            const topicB = 202;
+            const adminId = 7401;
+            transport.chatMembers.set(memberKey(chatId, adminId), 'administrator');
+
+            // 1) Clan with fresh snapshot (12 min ago) subscribed with players preset (system = false)
+            const freshClan = makeCompleteClanData({ tag: '#2PP0P', name: 'Fresh Clan' });
+            clansRepo.saveClan(freshClan.clan);
+            clansRepo.saveClanSnapshot(freshClan.clanSnapshot);
+            db.connection
+                .prepare(`UPDATE clan_snapshots SET created_at = ? WHERE clan_tag = '#2PP0P';`)
+                .run(nowSec - 12 * 60);
+
+            // 2) Clan with stale snapshot (2h 10m ago) subscribed with management preset (system = true)
+            const staleClan = makeCompleteClanData({ tag: '#2PP0Y', name: 'Stale Clan' });
+            clansRepo.saveClan(staleClan.clan);
+            clansRepo.saveClanSnapshot(staleClan.clanSnapshot);
+            db.connection
+                .prepare(`UPDATE clan_snapshots SET created_at = ? WHERE clan_tag = '#2PP0Y';`)
+                .run(nowSec - (2 * 3600 + 10 * 60));
+
+            // 3) Clan without any snapshot yet
+            clansRepo.insertMinimalClan('#2PP0G');
+
+            subscriptionRepo.saveTelegramChat(chatId, topicA, 'Forum Topic A');
+            subscriptionRepo.saveTelegramChat(chatId, topicB, 'Forum Topic B');
+            subscriptionRepo.subscribeToChat(chatId, topicA, '#2PP0P', 'players');
+            subscriptionRepo.subscribeToChat(chatId, topicA, '#2PP0Y', 'management');
+            subscriptionRepo.subscribeToChat(chatId, topicA, '#2PP0G', 'players');
+            subscriptionRepo.subscribeToChat(chatId, topicB, '#2PP0Y', 'management');
+
+            const topicBSubId = subscriptionRepo.getSubscriptionId(chatId, topicB, '#2PP0Y');
+            const topicASubId = subscriptionRepo.getSubscriptionId(chatId, topicA, '#2PP0Y');
+            expect(topicASubId).not.toBeNull();
+            expect(topicBSubId).not.toBeNull();
+            if (topicASubId === null || topicBSubId === null) {
+                throw new Error('Expected subscription IDs');
+            }
+
+            // Seed failed + delayed pending notifications in Topic A only
+            domainEventsRepo.appendEvent(
+                {
+                    eventType: 'war_ended',
+                    eventId: 'evt-fail-a',
+                    payload: '{}',
+                    payloadVersion: 1,
+                    clanTag: '#2PP0Y',
+                },
+                [
+                    {
+                        chatId,
+                        messageThreadId: topicA,
+                        category: 'summaries',
+                        subscriptionId: topicASubId,
+                    },
+                ],
+            );
+            domainEventsRepo.appendEvent(
+                {
+                    eventType: 'war_ended',
+                    eventId: 'evt-delay-a',
+                    payload: '{}',
+                    payloadVersion: 1,
+                    clanTag: '#2PP0Y',
+                },
+                [
+                    {
+                        chatId,
+                        messageThreadId: topicA,
+                        category: 'summaries',
+                        subscriptionId: topicASubId,
+                    },
+                ],
+            );
+            const dests = domainEventsRepo.getPendingDestinations(10);
+            const failDest = dests.find((d) => d.eventId === 'evt-fail-a');
+            const delayDest = dests.find((d) => d.eventId === 'evt-delay-a');
+            if (failDest === undefined || delayDest === undefined) {
+                throw new Error('Expected destinations');
+            }
+
+            notificationRepo.enqueueDomainEventIfAbsent(
+                'Failed msg',
+                failDest.destinationId,
+                'war_ended',
+                'evt-fail-a',
+                chatId,
+                topicA,
+            );
+            db.connection
+                .prepare(
+                    `UPDATE notifications SET status = 'failed', attempts = 4 WHERE event_id = 'evt-fail-a';`,
+                )
+                .run();
+
+            notificationRepo.enqueueDomainEventIfAbsent(
+                'Delayed msg',
+                delayDest.destinationId,
+                'war_ended',
+                'evt-delay-a',
+                chatId,
+                topicA,
+            );
+            db.connection
+                .prepare(
+                    `UPDATE notifications SET created_at = ?, next_attempt_at = ?, attempts = 1 WHERE event_id = 'evt-delay-a';`,
+                )
+                .run(nowSec - 60, nowSec + 120);
+
+            // Card A in Topic A (players preset, system = false): shows freshness, hides delivery errors
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    queryId: 'q-card-players',
+                    data: 'clans:card:#2PP0P',
+                    chatId,
+                    chatType: 'supergroup',
+                    userId: adminId,
+                    messageThreadId: topicA,
+                }),
+            );
+            const playersCardText = String(transport.editedMessages().at(-1)?.text);
+            expect(playersCardText).toContain('Обновлено: 12 мин назад');
+            expect(playersCardText).not.toContain('данные могли устареть');
+            expect(playersCardText).not.toContain('Доставка:');
+
+            // Card C in Topic A (no snapshot, system = false): shows "Обновлено: нет данных", hides delivery
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    queryId: 'q-card-nosnap',
+                    data: 'clans:card:#2PP0G',
+                    chatId,
+                    chatType: 'supergroup',
+                    userId: adminId,
+                    messageThreadId: topicA,
+                }),
+            );
+            const noSnapCardText = String(transport.editedMessages().at(-1)?.text);
+            expect(noSnapCardText).toContain('Обновлено: нет данных');
+            expect(noSnapCardText).not.toContain('Доставка:');
+
+            // Card B in Topic A (management preset, system = true): shows stale warning + delivery issues
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    queryId: 'q-card-mgmt-a',
+                    data: 'clans:card:#2PP0Y',
+                    chatId,
+                    chatType: 'supergroup',
+                    userId: adminId,
+                    messageThreadId: topicA,
+                }),
+            );
+            const mgmtCardAText = String(transport.editedMessages().at(-1)?.text);
+            expect(mgmtCardAText).toContain('Обновлено: 2 ч 10 мин назад');
+            expect(mgmtCardAText).toContain(
+                '⚠️ данные могли устареть — возможен сбой синхронизации',
+            );
+            expect(mgmtCardAText).toContain(
+                'Доставка: ⚠️ ошибок доставки: 1, в очереди с задержкой: 1',
+            );
+
+            // Card B in Topic B (management preset, system = true, no issues in Topic B): isolated -> "без ошибок"
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    queryId: 'q-card-mgmt-b',
+                    data: 'clans:card:#2PP0Y',
+                    chatId,
+                    chatType: 'supergroup',
+                    userId: adminId,
+                    messageThreadId: topicB,
+                }),
+            );
+            const mgmtCardBText = String(transport.editedMessages().at(-1)?.text);
+            expect(mgmtCardBText).toContain('Обновлено: 2 ч 10 мин назад');
+            expect(mgmtCardBText).toContain('Доставка: ✅ без ошибок');
+
+            // Cancelling unlink from Card B in Topic A restores card with freshness and delivery health
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    queryId: 'q-card-unlink-cancel',
+                    data: 'clans:unlink_cancel:#2PP0Y:c:1',
+                    chatId,
+                    chatType: 'supergroup',
+                    userId: adminId,
+                    messageThreadId: topicA,
+                }),
+            );
+            const restoredCardText = String(transport.editedMessages().at(-1)?.text);
+            expect(restoredCardText).toContain('Обновлено: 2 ч 10 мин назад');
+            expect(restoredCardText).toContain(
+                'Доставка: ⚠️ ошибок доставки: 1, в очереди с задержкой: 1',
+            );
         });
 
         it('handles clans:unlink list, confirmation/cancel, clan removal, repeat click, non-admin and API/DB errors', async () => {
@@ -3817,17 +4053,20 @@ describe('TelegramBotService', () => {
             });
         });
 
-        it('navigates all attack guide screens (TH7-TH18 -> strategies -> guides -> two HTML messages)', async () => {
+        it('navigates all attack guide screens (TH7-TH18 -> strategies -> guides -> single combined HTML message)', async () => {
             const { service, transport } = createHarness();
 
             await service.bot.handleUpdate(makeCallbackUpdate({ data: 'guides:townhalls' }));
             const thEdit = transport.editedMessages()[0];
             expect(thEdit?.text).toBe('Выберите ратушу:');
             const thKeyboard = getInlineKeyboard(thEdit);
-            expect(thKeyboard).toHaveLength(4);
+            expect(thKeyboard).toHaveLength(5);
             expect(thKeyboard[0]?.[0]?.callback_data).toBe('guides:townhall:7');
             expect(thKeyboard[2]?.[1]?.callback_data).toBe('guides:townhall:14');
             expect(thKeyboard[3]?.[2]?.callback_data).toBe('guides:townhall:18');
+            expect(thKeyboard[4]).toEqual([
+                { text: '🏠 В главное меню', callback_data: 'menu:start' },
+            ]);
 
             await service.bot.handleUpdate(makeCallbackUpdate({ data: 'guides:townhall:14' }));
             const strategyEdit = transport.editedMessages()[1];
@@ -3858,19 +4097,197 @@ describe('TelegramBotService', () => {
                 }),
             );
             const sent = transport.sentMessages();
-            expect(sent).toHaveLength(2);
+            expect(sent).toHaveLength(1);
             expect(sent[0]?.parse_mode).toBe('HTML');
             expect(sent[0]?.message_thread_id).toBe(21);
             expect(sent[0]?.text).toBe(
                 'Zap Dragons TH14\nhttps://youtube.example/zap-dragons-th14',
             );
-            expect(sent[1]?.parse_mode).toBe('HTML');
-            expect(sent[1]?.message_thread_id).toBe(21);
-            expect(String(sent[1]?.text)).toContain('вернуться');
-            const navKeyboard = getInlineKeyboard(sent[1]);
-            expect(navKeyboard[0]?.[0]?.callback_data).toBe('guides:strategy:14:zap_dragons');
-            expect(navKeyboard[1]?.[0]?.callback_data).toBe('guides:townhall:14');
-            expect(navKeyboard[2]?.[0]?.callback_data).toBe('menu:start');
+            const navKeyboard = getInlineKeyboard(sent[0]);
+            expect(navKeyboard).toEqual([
+                [
+                    {
+                        text: '⬅️ Другие гайды: Zap Dragons',
+                        callback_data: 'guides:strategy:14:zap_dragons',
+                    },
+                ],
+                [{ text: '⬅️ К выбору стратегий', callback_data: 'guides:townhall:14' }],
+                [{ text: '🏠 В главное меню', callback_data: 'menu:start' }],
+            ]);
+        });
+
+        it('handles empty strategies list and empty guides list with clear text and back button', async () => {
+            const sparseCatalog = AttackGuideCatalog.fromJson({
+                guides: [
+                    {
+                        id: 'zap_dragons_th14',
+                        army_id: 'zap_dragons',
+                        army_title: 'Zap Dragons',
+                        variant_id: 'classic',
+                        variant_title: 'Classic',
+                        title: 'Zap Dragons TH14',
+                        town_halls: [14],
+                        youtube_url: 'https://youtube.example/zap-dragons-th14',
+                        sort_order: 1,
+                        enabled: true,
+                    },
+                    {
+                        id: 'disabled_th14_guide',
+                        army_id: 'disabled_army',
+                        army_title: 'Disabled Army',
+                        variant_id: 'hidden',
+                        variant_title: 'Hidden',
+                        title: 'Disabled Guide',
+                        town_halls: [14],
+                        youtube_url: 'https://youtube.example/disabled',
+                        sort_order: 2,
+                        enabled: false,
+                    },
+                ],
+            });
+            const { service, transport } = createHarness({ attackGuideCatalog: sparseCatalog });
+
+            // TH7 has no strategies in sparseCatalog
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 8201,
+                    queryId: 'q-empty-strategies',
+                    data: 'guides:townhall:7',
+                }),
+            );
+            // Missing strategy id on TH14 has no guides
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 8202,
+                    queryId: 'q-empty-guides-missing',
+                    data: 'guides:strategy:14:missing_strategy',
+                }),
+            );
+            // Disabled-only strategy on TH14 has no enabled guides
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 8203,
+                    queryId: 'q-empty-guides-disabled',
+                    data: 'guides:strategy:14:disabled_army',
+                }),
+            );
+
+            expect(transport.answeredCallbackQueries()).toHaveLength(3);
+            expect(transport.sentMessages()).toHaveLength(0);
+            const edits = transport.editedMessages();
+            expect(edits).toHaveLength(3);
+
+            expect(edits[0]?.text).toBe('Для Ратуши 7 пока нет доступных стратегий.');
+            expect(getInlineKeyboard(edits[0])).toEqual([
+                [{ text: '⬅️ К выбору ратуши', callback_data: 'guides:townhalls' }],
+            ]);
+
+            expect(edits[1]?.text).toBe(
+                'Для выбранной стратегии на Ратуше 14 пока нет доступных гайдов.',
+            );
+            expect(getInlineKeyboard(edits[1])).toEqual([
+                [{ text: '⬅️ К выбору стратегий', callback_data: 'guides:townhall:14' }],
+            ]);
+
+            expect(edits[2]?.text).toBe(
+                'Для выбранной стратегии на Ратуше 14 пока нет доступных гайдов.',
+            );
+            expect(getInlineKeyboard(edits[2])).toEqual([
+                [{ text: '⬅️ К выбору стратегий', callback_data: 'guides:townhall:14' }],
+            ]);
+        });
+
+        it('responds with clear alert for missing or disabled guide without overwriting chat message', async () => {
+            const { service, transport } = createHarness();
+
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 8301,
+                    queryId: 'q-guide-disabled',
+                    data: 'guides:guide:14:disabled_guide',
+                }),
+            );
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 8302,
+                    queryId: 'q-guide-missing',
+                    data: 'guides:guide:14:missing_guide',
+                }),
+            );
+
+            expect(transport.answeredCallbackQueries()).toEqual([
+                {
+                    callback_query_id: 'q-guide-disabled',
+                    text: GUIDE_NOT_FOUND_TEXT,
+                    show_alert: true,
+                },
+                {
+                    callback_query_id: 'q-guide-missing',
+                    text: GUIDE_NOT_FOUND_TEXT,
+                    show_alert: true,
+                },
+            ]);
+            expect(transport.editedMessages()).toHaveLength(0);
+            expect(transport.sentMessages()).toHaveLength(0);
+        });
+
+        it('reports temporary unavailability with main menu button for all guide callbacks when catalog is unavailable', async () => {
+            const { service, transport } = createHarness({
+                attackGuideCatalog: AttackGuideCatalog.unavailable(),
+            });
+
+            const guideCallbacks = [
+                'guides:townhalls',
+                'guides:townhall:14',
+                'guides:strategy:14:zap_dragons',
+                'guides:guide:14:zap_dragons_th14',
+            ];
+
+            for (const [index, data] of guideCallbacks.entries()) {
+                await service.bot.handleUpdate(
+                    makeCallbackUpdate({
+                        updateId: 8000 + index,
+                        queryId: `q-unavail-${String(index)}`,
+                        data,
+                    }),
+                );
+            }
+
+            expect(transport.answeredCallbackQueries()).toHaveLength(guideCallbacks.length);
+            expect(transport.sentMessages()).toHaveLength(0);
+            const edits = transport.editedMessages();
+            expect(edits).toHaveLength(guideCallbacks.length);
+
+            for (const edit of edits) {
+                expect(edit.parse_mode).toBe('HTML');
+                expect(edit.text).toBe(GUIDES_UNAVAILABLE_TEXT);
+                expect(getInlineKeyboard(edit)).toEqual([
+                    [{ text: '🏠 В главное меню', callback_data: 'menu:start' }],
+                ]);
+            }
+
+            // Returning to main menu and other commands continue working normally
+            await service.bot.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 8100,
+                    queryId: 'q-back-menu',
+                    data: 'menu:start',
+                }),
+            );
+            const menuEdit = transport.editedMessages()[guideCallbacks.length];
+            expect(String(menuEdit?.text)).toContain('Выберите раздел');
+
+            await service.bot.handleUpdate(
+                makeMessageUpdate({
+                    updateId: 8101,
+                    chatId: 500,
+                    chatType: 'private',
+                    userId: 500,
+                    text: '/help',
+                }),
+            );
+            expect(transport.sentMessages()).toHaveLength(1);
+            expect(String(transport.sentMessages()[0]?.text)).toContain('Помощь');
         });
 
         it('answers and safely ignores stale, unknown, broken callbacks and continues when answerCallbackQuery fails', async () => {
@@ -3882,9 +4299,6 @@ describe('TelegramBotService', () => {
                 'unknown:command',
                 'guides:townhall:6',
                 'guides:townhall:19',
-                'guides:strategy:14:missing_strategy',
-                'guides:guide:14:disabled_guide',
-                'guides:guide:14:missing_guide',
                 'clans:unlink:#BAD_TAG!',
                 'clans:unlink:#2PPLQ:extra',
             ];
@@ -3957,18 +4371,28 @@ describe('TelegramBotService', () => {
             );
 
             const sent = transport.sentMessages();
-            expect(sent).toHaveLength(4);
+            expect(sent).toHaveLength(2);
             expect(sent[0]?.parse_mode).toBe('HTML');
             expect(sent[0]?.text).toBe(
                 'TH14 &lt;Zap&gt; &amp; Dragons\nhttps://www.youtube.com/watch?v=abc123&amp;t=42',
             );
-            expect(sent[2]?.text).toBe(sent[0]?.text);
+            expect(getInlineKeyboard(sent[0])).toEqual([
+                [
+                    {
+                        text: '⬅️ Другие гайды: Zap & Dragons',
+                        callback_data: 'guides:strategy:14:zap_dragons',
+                    },
+                ],
+                [{ text: '⬅️ К выбору стратегий', callback_data: 'guides:townhall:14' }],
+                [{ text: '🏠 В главное меню', callback_data: 'menu:start' }],
+            ]);
+            expect(sent[1]?.text).toBe(sent[0]?.text);
         });
 
-        it('ignores guide callback when guide is incompatible with callback townHall and allows universal guides', async () => {
+        it('responds with alert when guide is incompatible with callback townHall and sends single message for universal guides', async () => {
             const { service, transport } = createHarness();
 
-            // zap_dragons_th14 is only for TH14; requesting it under TH15 must be ignored
+            // zap_dragons_th14 is only for TH14; requesting it under TH15 must respond with an alert
             await service.bot.handleUpdate(
                 makeCallbackUpdate({
                     queryId: 'mismatch-1',
@@ -3982,7 +4406,18 @@ describe('TelegramBotService', () => {
                 }),
             );
 
-            expect(transport.answeredCallbackQueries()).toHaveLength(2);
+            expect(transport.answeredCallbackQueries()).toEqual([
+                {
+                    callback_query_id: 'mismatch-1',
+                    text: GUIDE_NOT_FOUND_TEXT,
+                    show_alert: true,
+                },
+                {
+                    callback_query_id: 'mismatch-2',
+                    text: GUIDE_NOT_FOUND_TEXT,
+                    show_alert: true,
+                },
+            ]);
             expect(transport.sentMessages()).toHaveLength(0);
             expect(transport.editedMessages()).toHaveLength(0);
 
@@ -3995,12 +4430,14 @@ describe('TelegramBotService', () => {
             );
 
             const sent = transport.sentMessages();
-            expect(sent).toHaveLength(2);
+            expect(sent).toHaveLength(1);
             expect(sent[0]?.text).toBe(
                 'Универсальный гайд по фаннелингу\nhttps://youtube.example/funnel',
             );
-            const navKeyboard = getInlineKeyboard(sent[1]);
+            const navKeyboard = getInlineKeyboard(sent[0]);
             expect(navKeyboard[0]?.[0]?.callback_data).toBe('guides:strategy:15:fundamentals');
+            expect(navKeyboard[1]?.[0]?.callback_data).toBe('guides:townhall:15');
+            expect(navKeyboard[2]?.[0]?.callback_data).toBe('menu:start');
         });
     });
 
@@ -5343,6 +5780,644 @@ describe('TelegramBotService', () => {
             expect(() => createHarness({ maxClansPerDestination: 0 })).toThrow(ValidationError);
             expect(() => createHarness({ maxTrackedClans: 0 })).toThrow(ValidationError);
             expect(() => createHarness({ maxTrackedClans: -1 })).toThrow(ValidationError);
+        });
+    });
+
+    describe('bounded update retry for transient errors (#56)', () => {
+        function createRecordingClock(initialMs = 1_700_000_000_000): {
+            readonly clock: Clock;
+            readonly sleepCalls: number[];
+        } {
+            let currentMs = initialMs;
+            const sleepCalls: number[] = [];
+            const clock: Clock = {
+                now: () => new Date(currentMs),
+                nowMs: () => currentMs,
+                nowEpochSeconds: () => Math.floor(currentMs / 1000),
+                sleep: (ms: number, signal?: AbortSignal) => {
+                    if (signal?.aborted) {
+                        const err = new Error('Operation was aborted');
+                        err.name = 'AbortError';
+                        return Promise.reject(err);
+                    }
+                    sleepCalls.push(ms);
+                    currentMs += Math.max(0, ms);
+                    return Promise.resolve();
+                },
+            };
+            return { clock, sleepCalls };
+        }
+
+        it('retries /link on transient SQLITE_BUSY and SQLITE_LOCKED with exponential backoff + jitter, preserves rate limit and CoC lookup memoization, and succeeds on 3rd attempt', async () => {
+            const { clock, sleepCalls } = createRecordingClock();
+            const notify = vi.fn();
+            const getCompleteClanData = vi
+                .fn()
+                .mockResolvedValue(
+                    makeCompleteClanData({ tag: '#2PPLQ', name: 'Busy Recovery Clan' }),
+                );
+
+            const { service, transactionManager, subscriptionRepo, transport } = createHarness({
+                clock,
+                clanManager: { notify },
+                cocApiClient: { getCompleteClanData },
+                updateRetry: {
+                    maxAttempts: 3,
+                    baseDelayMs: 200,
+                    maxDelayMs: 5_000,
+                    jitterRatio: 0.25,
+                    random: () => 0.5,
+                },
+            });
+
+            const originalRetryInTx =
+                transactionManager.retryInTransaction.bind(transactionManager);
+            let txAttempt = 0;
+            const txSpy = vi
+                .spyOn(transactionManager, 'retryInTransaction')
+                .mockImplementation((operation) => {
+                    txAttempt += 1;
+                    if (txAttempt === 1) {
+                        throw new DatabaseError('database is busy', { sqliteCode: 'SQLITE_BUSY' });
+                    }
+                    if (txAttempt === 2) {
+                        throw new DatabaseError('database table is locked', {
+                            sqliteCode: 'SQLITE_LOCKED',
+                        });
+                    }
+                    return originalRetryInTx(operation);
+                });
+
+            await service.handleUpdate(
+                makeMessageUpdate({
+                    updateId: 5601,
+                    chatId: 9001,
+                    chatType: 'private',
+                    userId: 9001,
+                    text: '/link #2PPLQ',
+                }),
+            );
+            txSpy.mockRestore();
+
+            expect(txAttempt).toBe(3);
+            // Attempt 1 -> 200 + round(200 * 0.25 * 0.5) = 225ms
+            // Attempt 2 -> 400 + round(400 * 0.25 * 0.5) = 450ms
+            expect(sleepCalls).toEqual([225, 450]);
+            expect(subscriptionRepo.hasSubscription(9001, 0, '#2PPLQ')).toBe(true);
+            expect(getCompleteClanData).toHaveBeenCalledTimes(1);
+            expect(notify).toHaveBeenCalledTimes(1);
+            expect(transport.sentMessages()).toHaveLength(1);
+            expect(String(transport.sentMessages()[0]?.text)).toContain(
+                'Подключён клан <b>Busy Recovery Clan</b>',
+            );
+
+            // Rate limiter was consumed only once across all 3 attempts (user still has 4 slots left)
+            for (const tag of ['#2PP1', '#2PP2', '#2PP3', '#2PP4']) {
+                await service.handleUpdate(
+                    makeMessageUpdate({
+                        chatId: 9001,
+                        chatType: 'private',
+                        userId: 9001,
+                        text: `/unlink ${tag}`,
+                    }),
+                );
+            }
+            expect(
+                transport
+                    .sentMessages()
+                    .some((msg) => String(msg.text) === COMMAND_RATE_LIMIT_EXCEEDED_TEXT),
+            ).toBe(false);
+        });
+
+        it('retries /unlink on transient SQLITE_BUSY and transient Telegram 503/HttpError without losing the original unlink confirmation', async () => {
+            const { clock, sleepCalls } = createRecordingClock();
+            const { service, clansRepo, subscriptionRepo, transactionManager, transport } =
+                createHarness({
+                    clock,
+                    updateRetry: {
+                        maxAttempts: 3,
+                        baseDelayMs: 100,
+                        maxDelayMs: 1_000,
+                        jitterRatio: 0,
+                    },
+                });
+
+            clansRepo.insertMinimalClan('#2PPLQ');
+            subscriptionRepo.saveTelegramChat(9002, 0, 'Private Chat');
+            subscriptionRepo.subscribeToChat(9002, 0, '#2PPLQ', 'management');
+
+            // Case 1: transient SQLITE_BUSY on /unlink attempt 1, then sendMessage fails with HttpError on attempt 2,
+            // and succeeds on attempt 3 with the original "отвязан от клана" message (not "не привязан").
+            const originalRetryInTx =
+                transactionManager.retryInTransaction.bind(transactionManager);
+            let txCalls = 0;
+            const txSpy = vi
+                .spyOn(transactionManager, 'retryInTransaction')
+                .mockImplementation((operation) => {
+                    txCalls += 1;
+                    if (txCalls === 1) {
+                        throw new DatabaseError('busy snapshot', {
+                            sqliteCode: 'SQLITE_BUSY_SNAPSHOT',
+                        });
+                    }
+                    return originalRetryInTx(operation);
+                });
+
+            let sendCalls = 0;
+            transport.sendMessageResponder = (payload) => {
+                sendCalls += 1;
+                if (sendCalls === 1) {
+                    return Promise.reject(new HttpError('Network reset', new Error('ECONNRESET')));
+                }
+                return Promise.resolve({
+                    ok: true,
+                    result: {
+                        message_id: 2000 + sendCalls,
+                        date: 1_700_000_000,
+                        chat: { id: Number(payload.chat_id), type: 'private' },
+                        text: String(payload.text),
+                    },
+                });
+            };
+
+            await service.handleUpdate(
+                makeMessageUpdate({
+                    updateId: 5602,
+                    chatId: 9002,
+                    chatType: 'private',
+                    userId: 9002,
+                    text: '/unlink #2PPLQ',
+                }),
+            );
+            txSpy.mockRestore();
+
+            expect(txCalls).toBe(2);
+            expect(sendCalls).toBe(2);
+            expect(sleepCalls).toEqual([100, 200]);
+            expect(subscriptionRepo.hasSubscription(9002, 0, '#2PPLQ')).toBe(false);
+            expect(String(transport.sentMessages().at(-1)?.text)).toContain(
+                'Готово! Личный чат отвязан от клана #2PPLQ.',
+            );
+        });
+
+        it('respects Telegram 429 retry_after and retries 5xx on /link without duplicating DB commit or ClanManager.notify', async () => {
+            const { clock, sleepCalls } = createRecordingClock();
+            const notify = vi.fn();
+            const { service, subscriptionRepo, transport } = createHarness({
+                clock,
+                clanManager: { notify },
+                updateRetry: {
+                    maxAttempts: 3,
+                    baseDelayMs: 250,
+                    maxDelayMs: 5_000,
+                    jitterRatio: 0,
+                },
+            });
+
+            transport.chatMembers.set(memberKey(-9003, 77), 'administrator');
+
+            let getChatMemberCalls = 0;
+            transport.getChatMemberResponder = () => {
+                getChatMemberCalls += 1;
+                if (getChatMemberCalls === 1) {
+                    return Promise.resolve({
+                        ok: false,
+                        error_code: 429,
+                        description: 'Too Many Requests: retry after 2',
+                        parameters: { retry_after: 2 },
+                    });
+                }
+                return Promise.resolve({
+                    ok: true,
+                    result: {
+                        status: 'administrator',
+                        user: { id: 77, is_bot: false, first_name: 'Admin' },
+                    },
+                });
+            };
+
+            let sendCalls = 0;
+            transport.sendMessageResponder = (payload) => {
+                sendCalls += 1;
+                if (sendCalls === 1) {
+                    return Promise.resolve({
+                        ok: false,
+                        error_code: 503,
+                        description: 'Service Unavailable',
+                    });
+                }
+                return Promise.resolve({
+                    ok: true,
+                    result: {
+                        message_id: 2100 + sendCalls,
+                        date: 1_700_000_000,
+                        chat: { id: Number(payload.chat_id), type: 'supergroup' },
+                        text: String(payload.text),
+                    },
+                });
+            };
+
+            await service.handleUpdate(
+                makeMessageUpdate({
+                    updateId: 5603,
+                    chatId: -9003,
+                    chatType: 'supergroup',
+                    title: 'Retry Squad',
+                    userId: 77,
+                    text: '/link #2PPLQ',
+                }),
+            );
+
+            // Attempt 1 failed on 429 retry_after=2 -> max(250, 2000) = 2000ms
+            // Attempt 2 committed DB, failed on sendMessage 503 -> backoff 500ms
+            // Attempt 3 re-sent committed confirmation without re-calling getChatMember or notify()
+            expect(sleepCalls).toEqual([2_000, 500]);
+            expect(getChatMemberCalls).toBe(2);
+            expect(sendCalls).toBe(2);
+            expect(notify).toHaveBeenCalledTimes(1);
+            expect(subscriptionRepo.hasSubscription(-9003, 0, '#2PPLQ')).toBe(true);
+            expect(String(transport.sentMessages().at(-1)?.text)).toContain(
+                'Подключён клан #2PPLQ.',
+            );
+        });
+
+        it('does not double-toggle settings:mirror when editMessageText fails transiently after DB commit', async () => {
+            const { clock, sleepCalls } = createRecordingClock();
+            const { service, clansRepo, subscriptionRepo, transport } = createHarness({
+                clock,
+                updateRetry: {
+                    maxAttempts: 3,
+                    baseDelayMs: 100,
+                    jitterRatio: 0,
+                },
+            });
+
+            clansRepo.insertMinimalClan('#2PPLQ');
+            subscriptionRepo.saveTelegramChat(9004, 0, 'Owner');
+            subscriptionRepo.subscribeToChat(9004, 0, '#2PPLQ', 'management');
+            expect(subscriptionRepo.getSubscription(9004, 0, '#2PPLQ')?.mirrorRuleEnabled).toBe(
+                false,
+            );
+
+            let editCalls = 0;
+            transport.editMessageTextResponder = () => {
+                editCalls += 1;
+                if (editCalls === 1) {
+                    return Promise.resolve({
+                        ok: false,
+                        error_code: 502,
+                        description: 'Bad Gateway',
+                    });
+                }
+                return Promise.resolve({ ok: true, result: true });
+            };
+
+            await service.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 5604,
+                    queryId: 'mirror-retry-1',
+                    chatId: 9004,
+                    chatType: 'private',
+                    userId: 9004,
+                    data: 'settings:mirror:#2PPLQ',
+                }),
+            );
+
+            expect(editCalls).toBe(2);
+            expect(sleepCalls).toEqual([100]);
+            expect(subscriptionRepo.getSubscription(9004, 0, '#2PPLQ')?.mirrorRuleEnabled).toBe(
+                true,
+            );
+            expect(transport.answeredCallbackQueries()).toHaveLength(1);
+            expect(String(transport.editedMessages().at(-1)?.text)).toContain(
+                'Первая атака не по зеркалу: вкл',
+            );
+        });
+
+        it('sends best-effort temporary error reply/alert when retries are exhausted on commands and callbacks', async () => {
+            const { clock, sleepCalls } = createRecordingClock();
+            const notify = vi.fn();
+            const { service, clansRepo, subscriptionRepo, transactionManager, transport } =
+                createHarness({
+                    clock,
+                    clanManager: { notify },
+                    updateRetry: {
+                        maxAttempts: 3,
+                        baseDelayMs: 100,
+                        jitterRatio: 0,
+                    },
+                });
+
+            transport.chatMembers.set(memberKey(-9005, 88), 'administrator');
+            const txSpy = vi
+                .spyOn(transactionManager, 'retryInTransaction')
+                .mockImplementation(() => {
+                    throw new DatabaseError('sqlite busy', { sqliteCode: 'SQLITE_BUSY' });
+                });
+
+            await service.handleUpdate(
+                makeMessageUpdate({
+                    updateId: 5605,
+                    chatId: -9005,
+                    chatType: 'supergroup',
+                    title: 'Forum Group',
+                    userId: 88,
+                    messageThreadId: 42,
+                    text: '/link #2PPLQ',
+                }),
+            );
+            txSpy.mockRestore();
+
+            expect(sleepCalls).toEqual([100, 200]);
+            expect(notify).not.toHaveBeenCalled();
+            expect(subscriptionRepo.hasSubscription(-9005, 42, '#2PPLQ')).toBe(false);
+            expect(transport.sentMessages()).toHaveLength(1);
+            expect(transport.sentMessages()[0]?.text).toBe(TEMPORARY_UPDATE_ERROR_TEXT);
+            expect(transport.sentMessages()[0]?.message_thread_id).toBe(42);
+
+            // Callback query exhausted on SQLITE_BUSY -> best-effort show_alert: true
+            clansRepo.insertMinimalClan('#2PPLQ');
+            subscriptionRepo.saveTelegramChat(9006, 0, 'Owner');
+            subscriptionRepo.subscribeToChat(9006, 0, '#2PPLQ', 'management');
+
+            const readSpy = vi
+                .spyOn(subscriptionRepo, 'getSubscriptionSummariesForDestination')
+                .mockImplementation(() => {
+                    throw new DatabaseError('database is locked');
+                });
+
+            await service.handleUpdate(
+                makeCallbackUpdate({
+                    updateId: 5606,
+                    queryId: 'cb-exhausted-1',
+                    chatId: 9006,
+                    chatType: 'private',
+                    userId: 9006,
+                    data: 'clans:list',
+                }),
+            );
+            readSpy.mockRestore();
+
+            expect(sleepCalls).toEqual([100, 200, 100, 200]);
+            expect(transport.answeredCallbackQueries()).toEqual([
+                {
+                    callback_query_id: 'cb-exhausted-1',
+                    text: TEMPORARY_CALLBACK_ERROR_TEXT,
+                    show_alert: true,
+                },
+            ]);
+            expect(transport.editedMessages()).toHaveLength(0);
+
+            // Even if best-effort sendMessage also fails with 503, update completes cleanly without throwing
+            transport.sendMessageResponder = () =>
+                Promise.resolve({
+                    ok: false,
+                    error_code: 503,
+                    description: 'Service Unavailable',
+                });
+            await expect(
+                service.handleUpdate(
+                    makeMessageUpdate({
+                        updateId: 5607,
+                        chatId: 9006,
+                        chatType: 'private',
+                        userId: 9006,
+                        text: '/start',
+                    }),
+                ),
+            ).resolves.toBeUndefined();
+        });
+
+        it('retries my_chat_member idempotently on transient SQLITE_BUSY and makes zero Telegram HTTP calls', async () => {
+            const { clock, sleepCalls } = createRecordingClock();
+            const { service, clansRepo, subscriptionRepo, transactionManager, transport } =
+                createHarness({
+                    clock,
+                    updateRetry: {
+                        maxAttempts: 3,
+                        baseDelayMs: 150,
+                        jitterRatio: 0,
+                    },
+                });
+
+            clansRepo.insertMinimalClan('#2PPLQ');
+            subscriptionRepo.saveTelegramChat(-9007, 0, 'Clan Group');
+            subscriptionRepo.subscribeToChat(-9007, 0, '#2PPLQ', 'players');
+
+            const originalRetryInTx =
+                transactionManager.retryInTransaction.bind(transactionManager);
+            let txCalls = 0;
+            const txSpy = vi
+                .spyOn(transactionManager, 'retryInTransaction')
+                .mockImplementation((operation) => {
+                    txCalls += 1;
+                    if (txCalls === 1) {
+                        throw new DatabaseError('sqlite busy', { sqliteCode: 'SQLITE_BUSY' });
+                    }
+                    return originalRetryInTx(operation);
+                });
+
+            const myChatMemberUpdate = {
+                update_id: 5608,
+                my_chat_member: {
+                    chat: { id: -9007, type: 'group', title: 'Clan Group' },
+                    from: { id: 100, is_bot: false, first_name: 'Admin' },
+                    date: 1_700_000_000,
+                    old_chat_member: {
+                        status: 'administrator',
+                        user: TEST_BOT_INFO,
+                    },
+                    new_chat_member: {
+                        status: 'kicked',
+                        user: TEST_BOT_INFO,
+                    },
+                },
+            } as unknown as Update;
+
+            await service.handleUpdate(myChatMemberUpdate);
+            txSpy.mockRestore();
+
+            expect(txCalls).toBe(2);
+            expect(sleepCalls).toEqual([150]);
+            expect(subscriptionRepo.hasSubscription(-9007, 0, '#2PPLQ')).toBe(false);
+            expect(clansRepo.isClanTracked('#2PPLQ')).toBe(false);
+            expect(transport.calls).toHaveLength(0);
+
+            // Re-delivering the same my_chat_member update is a safe idempotent no-op
+            await service.handleUpdate(myChatMemberUpdate);
+            expect(transport.calls).toHaveLength(0);
+        });
+
+        it('skips permanent errors and malformed or unsupported updates without retrying or blocking getUpdates', async () => {
+            const { clock, sleepCalls } = createRecordingClock();
+            const { service, subscriptionRepo, transport } = createHarness({
+                clock,
+                updateRetry: {
+                    maxAttempts: 3,
+                    baseDelayMs: 250,
+                    jitterRatio: 0,
+                },
+            });
+
+            const controller = new AbortController();
+            let pollCount = 0;
+
+            transport.getUpdatesResponder = async (payload, signal) => {
+                if (payload.limit === 1 || controller.signal.aborted) {
+                    return { ok: true, result: [] };
+                }
+
+                pollCount += 1;
+
+                if (pollCount === 1) {
+                    // Malformed message (missing chat), malformed callback_query (missing message),
+                    // malformed my_chat_member (missing new_chat_member), and unsupported update
+                    return {
+                        ok: true,
+                        result: [
+                            { update_id: 10, message: { message_id: 1, date: 1_700_000_000 } },
+                            { update_id: 11, callback_query: { id: 'bad-cb' } },
+                            {
+                                update_id: 12,
+                                my_chat_member: { chat: null },
+                            },
+                            { update_id: 13 },
+                        ],
+                    };
+                }
+
+                if (pollCount === 2) {
+                    // Permanent Telegram 403 error on /start must NOT be retried
+                    transport.failSendMessage = true;
+                    return {
+                        ok: true,
+                        result: [
+                            makeMessageUpdate({
+                                updateId: 14,
+                                chatId: 9010,
+                                chatType: 'private',
+                                userId: 9010,
+                                text: '/start',
+                            }),
+                        ],
+                    };
+                }
+
+                if (pollCount === 3) {
+                    // Subsequent valid /link update still succeeds immediately
+                    transport.failSendMessage = false;
+                    return {
+                        ok: true,
+                        result: [
+                            makeMessageUpdate({
+                                updateId: 15,
+                                chatId: 9010,
+                                chatType: 'private',
+                                userId: 9010,
+                                text: '/link #2PPLQ',
+                            }),
+                        ],
+                    };
+                }
+
+                return await new Promise<ApiResponse<unknown>>((_resolve, reject) => {
+                    queueMicrotask(() => {
+                        controller.abort();
+                    });
+                    signal?.addEventListener(
+                        'abort',
+                        () => {
+                            const err = new Error('Aborted');
+                            err.name = 'AbortError';
+                            reject(err);
+                        },
+                        { once: true },
+                    );
+                });
+            };
+
+            await service.start(controller.signal);
+
+            expect(pollCount).toBe(4);
+            expect(sleepCalls).toEqual([]);
+            expect(subscriptionRepo.hasSubscription(9010, 0, '#2PPLQ')).toBe(true);
+            // 1 failed 403 sendMessage (not retried) + 1 successful /link reply
+            expect(transport.sentMessages()).toHaveLength(2);
+        });
+
+        it('cancels retry backoff immediately on AbortSignal without running further attempts or sending error replies', async () => {
+            const fakeClock = new FakeClock(1_700_000_000_000);
+            const { service, transactionManager, subscriptionRepo, transport } = createHarness({
+                clock: fakeClock,
+                updateRetry: {
+                    maxAttempts: 3,
+                    baseDelayMs: 500,
+                    jitterRatio: 0,
+                },
+            });
+
+            let resolveEnteredSleep: (() => void) | undefined;
+            const enteredSleep = new Promise<void>((resolve) => {
+                resolveEnteredSleep = resolve;
+            });
+            const originalSleep = fakeClock.sleep.bind(fakeClock);
+            vi.spyOn(fakeClock, 'sleep').mockImplementation((ms, signal) => {
+                const promise = originalSleep(ms, signal);
+                resolveEnteredSleep?.();
+                return promise;
+            });
+
+            let attempts = 0;
+            const txSpy = vi
+                .spyOn(transactionManager, 'retryInTransaction')
+                .mockImplementation(() => {
+                    attempts += 1;
+                    throw new DatabaseError('sqlite busy', { sqliteCode: 'SQLITE_BUSY' });
+                });
+
+            const controller = new AbortController();
+            const updatePromise = service.handleUpdate(
+                makeMessageUpdate({
+                    updateId: 5610,
+                    chatId: 9020,
+                    chatType: 'private',
+                    userId: 9020,
+                    text: '/link #2PPLQ',
+                }),
+                controller.signal,
+            );
+
+            // Wait deterministically until the handler enters retry backoff sleep
+            await enteredSleep;
+            expect(attempts).toBe(1);
+            expect(fakeClock.pendingSleepCount()).toBe(1);
+
+            controller.abort();
+            await updatePromise;
+            txSpy.mockRestore();
+
+            expect(attempts).toBe(1);
+            expect(fakeClock.pendingSleepCount()).toBe(0);
+            expect(subscriptionRepo.hasSubscription(9020, 0, '#2PPLQ')).toBe(false);
+            expect(transport.sentMessages()).toHaveLength(0);
+        });
+
+        it('rejects invalid updateRetry configuration in TelegramBotService constructor', () => {
+            expect(() => createHarness({ updateRetry: { maxAttempts: 0 } })).toThrow(
+                ValidationError,
+            );
+            expect(() => createHarness({ updateRetry: { baseDelayMs: -1 } })).toThrow(
+                ValidationError,
+            );
+            expect(() =>
+                createHarness({ updateRetry: { baseDelayMs: 500, maxDelayMs: 100 } }),
+            ).toThrow(ValidationError);
+            expect(() => createHarness({ updateRetry: { jitterRatio: 1.5 } })).toThrow(
+                ValidationError,
+            );
+            expect(() => createHarness({ updateRetry: { jitterRatio: -0.1 } })).toThrow(
+                ValidationError,
+            );
         });
     });
 });

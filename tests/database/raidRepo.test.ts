@@ -1069,4 +1069,57 @@ describe('RaidRepo', () => {
             ],
         });
     });
+
+    it('loads existing raid observation by startTime, enforces passed end_time in countSkippedIncompleteRaids, and returns analytics window bounds', () => {
+        const { clansRepo, raidRepo } = createMigratedDb();
+        clansRepo.insertMinimalClan('#CLAN1');
+
+        expect(raidRepo.getRaidObservationByStartTime('#CLAN1', 1_000)).toBeNull();
+
+        const r1 = raidRepo.saveRaid(
+            makeRaid({ clanTag: '#CLAN1', startTime: 1_000, endTime: 1_500, state: 'ended' }),
+        );
+        const r2Ongoing = raidRepo.saveRaid(
+            makeRaid({ clanTag: '#CLAN1', startTime: 2_000, endTime: 2_500, state: 'ongoing' }),
+        );
+        expect(raidRepo.getRaidObservationByStartTime('#CLAN1', 2_000)).toEqual({
+            raidId: r2Ongoing.raidId,
+            state: 'ongoing',
+            isComplete: false,
+        });
+
+        // Incomplete raid whose end_time is still in the future relative to current.end_time (and explicit now)
+        raidRepo.saveRaid(
+            makeRaid({ clanTag: '#CLAN1', startTime: 2_600, endTime: 9_999, state: 'ongoing' }),
+        );
+
+        const current = raidRepo.saveRaid(
+            makeRaid({ clanTag: '#CLAN1', startTime: 3_000, endTime: 3_500, state: 'ended' }),
+        );
+        expect(raidRepo.getRaidObservationByStartTime('#CLAN1', 3_000)).toEqual({
+            raidId: current.raidId,
+            state: 'ended',
+            isComplete: true,
+        });
+
+        // Default cutoff uses current.end_time (3_500): r2Ongoing (end=2_500) is counted, future end=9_999 is excluded
+        expect(raidRepo.countSkippedIncompleteRaids(current, 3)).toBe(1);
+        // Explicit now before r2Ongoing.end_time (2_400): neither incomplete raid has passed end_time yet
+        expect(raidRepo.countSkippedIncompleteRaids(current, 3, 2_400)).toBe(0);
+        // Explicit now after r2Ongoing.end_time (2_500): r2Ongoing is counted
+        expect(raidRepo.countSkippedIncompleteRaids(current, 3, 2_500)).toBe(1);
+
+        // Fewer complete raids than limit (1 < 3) => window starts at 0 and ends at current.end_time
+        expect(raidRepo.getRaidAnalyticsWindowBounds(current, 3)).toEqual({
+            periodStart: 0,
+            periodEnd: 3_500,
+        });
+        // Full window (limit = 1 matches r1 at startTime = 1_000) => window is [1_000, 3_500]
+        expect(raidRepo.getRaidAnalyticsWindowBounds(current, 1)).toEqual({
+            periodStart: 1_000,
+            periodEnd: 3_500,
+        });
+        expect(raidRepo.getRaidAnalyticsWindowBounds(current, 0)).toBeNull();
+        expect(r1.raidId).toBeGreaterThan(0);
+    });
 });

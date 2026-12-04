@@ -24,6 +24,7 @@ import {
     type ActiveMembersReader,
     type ClanwarRosterReader,
 } from '../reports/clanwarRosterFormatter.js';
+import type { SyncOutageCoverageReader } from '../reports/coverageGapNote.js';
 import { PRIVATE_WAR_LOG_WARNING_TEXT } from './linkOnboarding.js';
 import {
     formatMirrorRuleStatusLabel,
@@ -85,6 +86,7 @@ export interface ClanReliabilityViewDataSource {
     readonly clansRepo: ActiveMembersReader & Pick<ClansRepo, 'getLatestSnapshotCreatedAt'>;
     readonly clanwarRepo: ClanwarRosterReader &
         Pick<ClanwarRepo, 'getLatestCompletedRegularWarReference'>;
+    readonly syncOutageRepo?: SyncOutageCoverageReader;
 }
 
 export interface ClanCardViewData {
@@ -331,7 +333,11 @@ export function loadClanReliabilityViewData(
         };
     }
 
-    const formatter = new ClanwarRosterFormatter(source.clansRepo, source.clanwarRepo);
+    const formatter = new ClanwarRosterFormatter(
+        source.clansRepo,
+        source.clanwarRepo,
+        source.syncOutageRepo,
+    );
     const syntheticEvent: WarEndedEvent = {
         type: APPLICATION_EVENT_TYPES.warEnded,
         clanTag: subscription.clanTag,

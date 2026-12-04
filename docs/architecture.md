@@ -14,8 +14,8 @@ ClashBot — автономный сервис мониторинга клано
 
 | Путь | Назначение | Границы и зависимости |
 | --- | --- | --- |
-| `src/cli.ts`, `src/main.ts`, `src/index.ts` | CLI-вход `dist/cli.js`, оркестрация `main()`, публичный barrel-экспорт | Инициализирует логгер, `ShutdownCoordinator`, конфиг и `Application`; завершает процесс с кодом `0` или `1` |
-| `src/app/` | Composition root (`application.ts`) и остановка (`shutdownCoordinator.ts`) | Собирает зависимости, запускает 4 цикла, управляет `AbortSignal` и общим бюджетом остановки |
+| `src/cli.ts`, `src/main.ts`, `src/index.ts` | CLI-вход `dist/cli.js`, оркестрация `main()`, публичный barrel-экспорт | Диспетчеризует запуск демона или операционную подкоманду `outbox <failed|requeue>`; инициализирует логгер, `ShutdownCoordinator`, конфиг и `Application`; завершает процесс с кодом `0` или `1` |
+| `src/app/` | Composition root (`application.ts`), остановка (`shutdownCoordinator.ts`) и outbox CLI (`outboxCli.ts`) | Собирает зависимости, запускает 4 цикла, управляет `AbortSignal` и общим бюджетом остановки; реализует `outbox failed` и `outbox requeue` поверх WAL-БД без остановки демона |
 | `src/config/` | Схема (`configSchema.ts`) и загрузка конфига/секретов (`loadConfig.ts`) | Валидирует `config.json`, `.env` и обязательные переменные окружения через `zod` |
 | `src/api/` | HTTP-клиент CoC API (`cocApiClient.ts`), ошибки, схемы `zod`, мапперы и парсер времени | Не знает о SQLite и Telegram; преобразует ответы API в доменные модели |
 | `src/models/` | Типы предметной области (`clan.ts`, `raid.ts`) | Чистые структуры данных; реэкспортирует базовые модели из `src/api/models.ts` |
@@ -41,7 +41,7 @@ ClashBot — автономный сервис мониторинга клано
 4. `createApplication()` инициализирует компоненты в строгом порядке (при ошибке уже открытые ресурсы закрываются в обратном порядке через `cleanups`):
    - захватывает эксклюзивную блокировку единственного экземпляра `acquireDatabaseInstanceLock()` на sidecar-файле `<database.path>.lock` (пропускается для `:memory:`); при активном другом экземпляре немедленно завершается с `InstanceLockError` до открытия БД и запуска циклов;
    - открывает единственное соединение `Database` и применяет миграции `MigratorManager.migrate()`;
-   - загружает каталог видео-гайдов `loadAttackGuideCatalog()`;
+   - загружает каталог видео-гайдов `loadAttackGuideCatalog()` (при ошибке чтения/парсинга/валидации логирует её с уровнем `error` и продолжает запуск с `AttackGuideCatalog.unavailable()`);
    - создаёт `CocApiClient` с привязкой к `coordinator.signal`;
    - создаёт 8 репозиториев (`ClansRepo`, `ClanwarRepo`, `ClanwarsLeagueRepo`, `RaidRepo`, `SubscriptionRepo`, `DomainEventsRepo`, `NotificationRepo`, `SyncOutageRepo`);
    - собирает `NotificationWorker`, `NotificationService`, `DomainEventWorker` и `DomainEventRecorder`;
@@ -72,10 +72,11 @@ ClashBot — автономный сервис мониторинга клано
 | Ключ JSON | Поле `AppConfig` | Тип | Значение по умолчанию | Назначение |
 | --- | --- | --- | --- | --- |
 | `api.use_tunnel` | `useTunnel` | `boolean` | `false` | Использовать `tunnel_base_url` вместо `base_url` |
-| `api.tunnel_base_url` | `tunnelBaseUrl` | `string` | `'https://localhost:8080/v1'` | URL локального SSH-туннеля (обязательно непустой при `use_tunnel: true`) |
-| `api.base_url` | `baseUrl` | `string` | `'https://api.clashofclans.com/v1/'` | Прямой базовый URL Clash of Clans API (непустой) |
+| `api.tunnel_base_url` | `tunnelBaseUrl` | `string` | `'https://localhost:8080/v1'` | URL локального SSH-туннеля (при `use_tunnel: true` — валидный `https://`-URL с loopback-хостом `localhost`, `127.0.0.1`, `::1`, `[::1]`) |
+| `api.base_url` | `baseUrl` | `string` | `'https://api.clashofclans.com/v1/'` | Прямой базовый URL Clash of Clans API (валидный `https://`-URL) |
 | `database.path` | `databasePath` | `string` | `'data/database.sqlite'` | Путь к файлу SQLite (непустой) |
 | `database.migrations_path` | `migrationPath` | `string` | `'migrations'` | Каталог `.sql`-миграций (непустой) |
+| `database.snapshot_retention_days` | `snapshotRetentionDays` | `number` (int `>= 1`) | `90` | Срок хранения старых `clan_snapshots`, `player_snapshots` и закрытых `sync_outages` в днях (последние снапшоты каждого клана и игрока всегда сохраняются) |
 | `telegram.attack_guides_path` | `attackGuidesPath` | `string` | `'resources/telegram/attack_guides.json'` | Путь к JSON-каталогу видео-гайдов (непустой) |
 | `limits.max_tracked_clans` | `maxTrackedClans` | `number` (int `>= 1`) | `20` | Максимальное число отслеживаемых кланов на инстанс ClashBot |
 
@@ -85,12 +86,17 @@ ClashBot — автономный сервис мониторинга клано
 
 `loadConfigFromArgs()` берёт путь к конфигу из `argv[0]` или `DEFAULT_CONFIG_PATH = 'config.json'`. Файл `.env` ищется в одном каталоге с `config.json` (`path.dirname(path.resolve(configPath))`) и не является обязательным:
 
-- `parseDotEnv` принимает строки вида `KEY=value` (пустые строки и `#` пропускаются, `\r` обрезается; экранирование и многострочные значения не поддерживаются).
+- `parseDotEnv` принимает строки вида `KEY=value`:
+  - удаляет ведущий UTF-8 BOM (`\uFEFF`) в начале файла и обрезает `\r` в конце строк (LF и CRLF);
+  - пропускает пустые/пробельные строки и строки комментариев `#` (включая комментарии с ведущими пробелами);
+  - обрезает пробелы вокруг ключа и вокруг некавыченных значений;
+  - поддерживает парные внешние одинарные (`'...'`) и двойные (`"..."`) кавычки со снятием внешних кавычек и сохранением внутренних пробелов, выбрасывая `ConfigError` при незакрытой/непарной кавычке или некорректной строке (без `=` или с пустым ключом);
+  - экранирование, встроенные (inline) `#`-комментарии в значении и многострочные значения не поддерживаются.
 - `loadDotEnv` записывает в окружение только те ключи, которые ещё не заданы (переменные процесса/контейнера имеют приоритет над `.env`).
 
 Обязательные секреты (`envSecretsSchema`):
-- `SUPERCELL_TOKEN` — Bearer-токен Clash of Clans API (непустая строка);
-- `TELEGRAM_TOKEN` — токен бота Telegram (непустая строка).
+- `SUPERCELL_TOKEN` — Bearer-токен Clash of Clans API (непустая строка с непробельными символами);
+- `TELEGRAM_TOKEN` — токен бота Telegram (непустая строка с непробельными символами).
 
 Опциональные переменные окружения логгера (`src/logging/logger.ts`):
 - `LOG_LEVEL` — `fatal | error | warn | info | debug | trace | silent` (по умолчанию `info`);
@@ -101,7 +107,7 @@ ClashBot — автономный сервис мониторинга клано
 `CocApiClient` (`src/api/cocApiClient.ts`) использует `undici` (`fetch` + `Agent`) с таймаутом `DEFAULT_COC_API_TIMEOUT_MS = 20_000` (20 секунд) на запрос и двойным связыванием `AbortSignal` (общего сигнала остановки и сигнала вызова).
 
 - **Заголовки**: `Authorization: Bearer <SUPERCELL_TOKEN>`, `Accept: Application/json`.
-- **TLS и туннель**: при `useTunnel: false` используется стандартный `Agent` с проверкой TLS; при `useTunnel: true` создаётся изолированный `Agent({ connect: { rejectUnauthorized: false } })` только для клиента туннеля.
+- **TLS и туннель**: конструктор `CocApiClient` (как и `loadConfig`) валидирует активный базовый URL и выбрасывает `ConfigError` при `http://`, невалидном URL, URL с учётными данными или non-loopback адресе в режиме туннеля. При `useTunnel: false` требуется `https://`-URL и используется стандартный `Agent` с проверкой TLS; при `useTunnel: true` требуется `https://`-URL с loopback-хостом (`localhost`, `127.0.0.1`, `::1`, `[::1]`) и создаётся изолированный `Agent({ connect: { rejectUnauthorized: false } })` только для клиента туннеля.
 - **Теги и URL**: `encodeClanTag` гарантирует префикс `#` и URL-кодирование; `buildEndpointUrl` нормализует слэши на стыке `baseUrl` и пути.
 
 Используемые endpoint'ы (`ClashOfClansApi`):
@@ -110,10 +116,11 @@ ClashBot — автономный сервис мониторинга клано
 | --- | --- | --- |
 | `getCompleteClanData` | `GET /clans/{tag}` | `404` → `null` |
 | `getCompleteRaidData` | `GET /clans/{tag}/capitalraidseasons?limit=1` | `404`, пустой `items: []` или `state === 'scheduled'` → `null` |
+| `getCompleteRaidSeasons` | `GET /clans/{tag}/capitalraidseasons?limit=4` (`DEFAULT_RAID_SEASONS_LIMIT = 4`) | `404` или пустой `items: []` → `[]`; элементы со `state === 'scheduled'` пропускаются, для остальных валидируются `members` и таймстампы |
 | `getCompleteClanwarData` | `GET /clans/{tag}/currentwar` | `state === 'notInWar'` → `null`; `403` пробрасывается как `CocApiError` |
-| `getCompleteClanwarsLeagueData` | `GET /clans/{tag}/currentwar/leaguegroup` + раунды `GET /clanwarleagues/wars/{warTag}` | `404` на группе или неактивном сезоне → `null`; пропускает `warTag === '#0'` и выбирает первый найденный раунд с участием целевого клана |
+| `getCompleteClanwarsLeagueData` | `GET /clans/{tag}/currentwar/leaguegroup` + раунды `GET /clanwarleagues/wars/{warTag}` | `404` на группе или неактивном сезоне → `null`; пропускает `warTag === '#0'` и уже завершённые раунды из опции `completedRoundNumbers` (сохраняя исходный 1-based `roundNumber = roundIndex + 1`), переиспользует ответы `getLeagueWarRound(warTag)` через опциональный `CwlWarRoundCache` на цикл синхронизации и выбирает первый найденный раунд с участием целевого клана |
 
-Все ответы `200 OK` валидируются схемами `zod` (`src/api/schemas.ts`). Ошибки классифицируются в `CocApiError` (`src/api/errors.ts`) со следующими `kind`:
+Все ответы `200 OK` валидируются схемами `zod` (`src/api/schemas.ts`) до любых записей в SQLite и генерации доменных событий: обязательные теги кланов, игроков и защитников должны быть непустыми и начинаться с `#` (без подстановок `'unknown'`/`''`), `getCompleteClanData` сверяет `clan.tag` с запрошенным тегом без учёта регистра, а для активных войн (`preparation`, `inWar`, `warEnded`) и не-`scheduled` рейдовых сезонов требуются валидные ненулевые временные метки (`parseApiTimeToUnix(...) > 0`); для `notInWar`, `scheduled` и необязательных декоративных полей сохраняется мягкая обработка. Ошибки классифицируются в `CocApiError` (`src/api/errors.ts`) со следующими `kind`:
 - **Повторяемые (`retryable: true`)**: `network`, `timeout`, `rate_limit` (HTTP `429` с разбором заголовка `Retry-After`), `server_error` (`5xx`).
 - **Неповторяемые (`retryable: false`)**: `forbidden` (`403`), `not_found` (`404`), `unexpected_status`, `invalid_json`, `invalid_schema`.
 
@@ -123,12 +130,12 @@ ClashBot — автономный сервис мониторинга клано
 
 ### Сервисы синхронизации
 
-Все фоновые синхронизаторы реализуют интерфейс `SyncService` (`getServiceName()`, `updateData(clanTag, signal)`):
+Все фоновые синхронизаторы реализуют интерфейс `SyncService` (`getServiceName()`, `updateData(clanTag, signal)` и опциональные хуки границ цикла `beginSyncCycle?()` / `endSyncCycle?()`):
 
 1. `ClanInfoService` — запрашивает состав и параметры клана; в одной транзакции сохраняет клан, игроков и снимки (`clans`, `players`, `clan_snapshots`, `player_snapshots`), обновляет `clan_memberships` и порождает события входа, выхода и смены игровой роли. При самой первой синхронизации клана (`activeMemberships.length === 0 && latestPlayerStates.length === 0`) события не генерируются (`isInitialSync`), чтобы не рассылать весь стартовый состав. Пустой ответ `null` трактуется как ошибка синхронизации.
 2. `ClanwarService` — синхронизирует текущую обычную войну (`wars`, `war_clans`, `war_members`, `attacks`). Ответ `notInWar` и закрытый журнал войн (`403`, если это не `accessDenied.invalidIp` и не `invalid authorization`) считаются штатным успешным результатом без записи сбоя.
-3. `RaidService` — запрашивает последний доступный рейдовый уикенд. Перед сохранением `player_raid_snapshots` гарантирует наличие записей игроков через `clansRepo.insertMinimal(playerTag, playerName)` в той же транзакции (сохраняя имя участника из рейдового ответа CoC API для гостей и обновляя устаревшее имя без затирания уже известного при пустом или отсутствующем имени). Штатное отсутствие данных рейда (`null`: `404`, пустой `items: []` или `state === 'scheduled'`) считается успешным пустым результатом без ретраев и без записи сбоя.
-4. `ClanwarLeagueService` — синхронизирует сезон CWL, состав и все найденные раунды. Отсутствие активного сезона (`null`) считается штатным успешным результатом.
+3. `RaidService` — запрашивает до 4 последних рейдовых сезонов (`getCompleteRaidSeasons`, `capitalraidseasons?limit=4`) для восстановления пропущенной после простоя истории. Все исторические завершённые сезоны (`index > 0`), а также ранее не наблюдавшийся в `ongoing` последний сезон (`index = 0`), завершившийся более 24 часов назад (`RAID_ENDED_REPORT_FRESHNESS_WINDOW_SECONDS = 86_400`), сохраняются тихо (`is_complete = 1`, `raids_ended` через `recordSkipped` без отправки запоздалых отчётов); актуальный сезон (`index = 0`) генерирует напоминания и `raids_ended` в обычном режиме. Перед сохранением `player_raid_snapshots` гарантирует наличие записей игроков через `clansRepo.insertMinimal(playerTag, playerName)` в той же транзакции (сохраняя имя участника из рейдового ответа CoC API для гостей и обновляя устаревшее имя без затирания уже известного при пустом или отсутствующем имени). Штатное отсутствие данных рейда (`[]` / `null`: `404`, пустой `items: []` или только `state === 'scheduled'`) считается успешным пустым результатом без ретраев и без записи сбоя.
+4. `ClanwarLeagueService` — синхронизирует сезон CWL, состав и все найденные раунды с двухуровневым кэшированием: до обхода `rounds` загружает из БД уже завершённые (`state = 'warEnded'` и `is_complete = 1`) раунды сезона для клана и пропускает их опрос (сохраняя исходный `roundNumber = roundIndex + 1`), а в рамках одного цикла `ClanManager.syncAll` переиспользует ответы `getLeagueWarRound(warTag)` через `CwlWarRoundCache` (с автоматическим сбросом в `endSyncCycle()`, поэтому активные раунды `preparation` / `inWar` между циклами не кэшируются). Отсутствие активного сезона (`null`) считается штатным успешным результатом.
 
 ### Оркестрация в `ClanManager` (`src/services/clanManager.ts`)
 
@@ -137,14 +144,16 @@ ClashBot — автономный сервис мониторинга клано
 | `cycleIntervalMs` | `15 * 60 * 1000` (15 мин) | Целевой интервал опроса каждого отслеживаемого клана по расписанию `next_due` (без накопления дрейфа от длительности обхода) |
 | `clanLoadRetryDelayMs` | `30 * 1000` (30 с) | Пауза при `DatabaseError` во время чтения списка отслеживаемых кланов |
 | `retryPolicy` | `maxAttempts = 3`, `initialDelayMs = 2000`, `linear` | Повторы отдельного сервиса (задержка `2 с` перед 2-й и `2 с` перед 3-й попыткой) |
+| `retentionCleanupIntervalMs` | `24 * 60 * 60 * 1000` (24 ч) | Интервал фоновой очистки устаревших `clan_snapshots`, `player_snapshots` и закрытых `sync_outages` старше `database.snapshot_retention_days` (с сохранением последних снапшотов) |
 
 На каждой итерации `syncAll()`:
 1. Загружает активные теги кланов через `clansRepo.getTrackedClans()` (`tracking_enabled = 1`), очищает из `nextDueByClan` снятые с отслеживания кланы и выбирает созревшие кланы (`due <= now`), ставя впервые обнаруженные кланы в начало очереди.
-2. Последовательно обходит пары `(clanTag, service)` для созревших кланов и после завершения клана пересчитывает его `next_due` от планового времени слота (`scheduledDue + cycleIntervalMs`). При перерасходе интервала (`overrun`) пропущенные слоты перескакиваются до ближайшего будущего слота без серии догоняющих циклов.
+2. При наличии созревших кланов вызывает `beginSyncCycle?.()` у сервисов, последовательно обходит пары `(clanTag, service)` и после завершения клана пересчитывает его `next_due` от планового времени слота (`scheduledDue + cycleIntervalMs`), а по выходу из цикла (включая `AbortSignal` и пробуждение `notify()`) гарантированно вызывает `endSyncCycle?.()` в `finally` для сброса циклического кэша. При перерасходе интервала (`overrun`) пропущенные слоты перескакиваются до ближайшего будущего слота без серии догоняющих циклов.
 3. Прерывание по `AbortSignal` выбрасывает `AbortError` и завершает цикл без инкремента сбоев.
 4. Если сервис исчерпал попытки (`!result.successFlag`), `ClanManager` в отдельной транзакции регистрирует/инкрементирует открытый эпизод в `sync_outages` и записывает `SyncFailureEvent`.
 5. При успешном результате (`result.successFlag`) проверяется открытый эпизод `sync_outages`; если он был открыт, эпизод закрывается (`recovered_at`) и в той же транзакции записывается `SyncRecoveryEvent`.
-6. Между слотами `ClanManager` спит до ближайшего `next_due` среди отслеживаемых кланов (или `cycleIntervalMs`, если отслеживаемых кланов нет). Вызов `clanManager.notify()` (выполняемый `TelegramBotService` после коммита `/link`) немедленно пробуждает ожидание или перечитывает список сразу после завершения текущего клана, запуская первичную синхронизацию нового клана без повторного запуска ещё не созревших кланов.
+6. При старте и далее раз в `24` часа (`retentionCleanupIntervalMs`) `ClanManager` в одной транзакции SQLite очищает устаревшие `clan_snapshots`, `player_snapshots` и закрытые `sync_outages` старше `database.snapshot_retention_days`, сохраняя последний снапшот каждого клана и каждой пары `(player_tag, clan_tag)` и не затрагивая `domain_events` и `notifications`.
+7. Между слотами `ClanManager` спит до ближайшего `next_due` среди отслеживаемых кланов (или `cycleIntervalMs`, если отслеживаемых кланов нет). Вызов `clanManager.notify()` (выполняемый `TelegramBotService` после коммита `/link`) немедленно пробуждает ожидание или перечитывает список сразу после завершения текущего клана, запуская первичную синхронизацию нового клана без повторного запуска ещё не созревших кланов.
 
 ## Кросс-слойные инварианты и поток событий
 
@@ -166,7 +175,8 @@ DomainEventWorker
                                                      ▼ (вне транзакции)
 NotificationWorker
   ├─ восстановление зависших sending-записей (при старте — всех; перед батчем — по TTL claimed_at <= now - claimTtlSeconds)
-  ├─ отмена просроченных pending-напоминаний (expires_at <= now → cancelled, last_error = 'notification expired')
+  ├─ отмена просроченных pending-напоминаний (expires_at <= now → cancelled) и пар SyncFailureEvent/SyncRecoveryEvent при недоставленном сбое
+  ├─ выборка пачки pending в round-robin порядке по (chat_id, message_thread_id) со строгим порядком частей part_index
   ├─ атомарный захват записи: claimForSending (status = 'sending', claimed_at = now WHERE status = 'pending' AND (expires_at IS NULL OR expires_at > now))
   ├─ HTTP sendMessage через TelegramGateway (grammY Api)
   └─ markAsSent / migrateChat+requeue (при 400 migrate_to_chat_id) / reschedule (или cancel при неактивной подписке либо истечении expires_at до следующей попытки) / markAsFailed (+ автоотключение подписки аналогично /unlink при постоянной недоступности назначения) (только из status = 'sending')
@@ -179,9 +189,9 @@ NotificationWorker
 - **Семантика доставки `at-least-once`**: при падении процесса или сбое БД после успешного `sendMessage`, но до `markAsSent`, запись остаётся в `'sending'` и после восстановления (при рестарте или по истечении `claimTtlSeconds`) будет поставлена в `'pending'` и отправлена повторно (если подписка всё ещё активна). Отмена подписки через `/unlink` отменяет `pending`-записи по `subscription_id` и не допускает нового захвата или новой попытки повтора; уже захваченный (`'sending'`) HTTP-запрос считается in-flight и может завершиться.
 
 Детальные контракты слоёв вынесены в SSOT-документы:
-- схема SQLite, миграции `001`–`016`, `PRAGMA` и контракты репозиториев → [`docs/database.md`](database.md);
-- каталог `ApplicationEvent`, payload, матрица доставки по аудиториям, контрольные точки, форматтеры и дедупликация → [`docs/reports.md`](reports.md);
-- входящий бот `TelegramBotService`, команды `/start`, `/link`, `/unlink`, права, форумные темы и `TelegramGateway` → [`docs/telegram.md`](telegram.md).
+- схема SQLite, миграции `001`–`017`, `PRAGMA` и контракты репозиториев → [`docs/database.md`](database.md);
+- каталог `ApplicationEvent`, payload, матрица доставки по категориям уведомлений, контрольные точки, форматтеры и дедупликация → [`docs/reports.md`](reports.md);
+- входящий бот `TelegramBotService`, команды `/start`, `/war`, `/cwl`, `/raid`, `/clan`, `/help`, `/link`, `/unlink`, права, форумные темы и `TelegramGateway` → [`docs/telegram.md`](telegram.md).
 
 ## Логирование и обработка ошибок
 
@@ -198,4 +208,4 @@ NotificationWorker
 - [`docs/telegram.md`](telegram.md) — `TelegramBotService`, права, форумные темы и `TelegramGateway`.
 - [`docs/deployment.md`](deployment.md) — Docker, GHCR, деплой, SSH-туннель и бэкапы SQLite.
 - [`docs/roadmap.md`](roadmap.md) — подтверждённое состояние AS-IS и известные ограничения.
-- [`docs/adr/`](adr/0001-typescript-nodejs-stack.md) — зафиксированные архитектурные решения (`0001`–`0005`).
+- [`docs/adr/`](adr/0001-typescript-nodejs-stack.md) — зафиксированные архитектурные решения (`0001`–`0006`).

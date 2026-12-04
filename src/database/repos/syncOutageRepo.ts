@@ -102,4 +102,52 @@ export class SyncOutageRepo {
             },
         );
     }
+
+    countOverlappingOutages(
+        clanTag: string,
+        serviceName: SyncServiceName | (string & {}),
+        periodStartEpochSeconds: number,
+        periodEndEpochSeconds: number,
+    ): number {
+        if (periodEndEpochSeconds <= 0 || periodStartEpochSeconds > periodEndEpochSeconds) {
+            return 0;
+        }
+
+        return runRepoQuery(
+            REPO_NAME,
+            'count synchronization outages overlapping analytics period',
+            { clanTag, serviceName, periodStartEpochSeconds, periodEndEpochSeconds },
+            () => {
+                const row = getConnection(this.source)
+                    .prepare<[string, string, number, number], { outage_count: number }>(
+                        `SELECT COUNT(*) AS outage_count
+                         FROM sync_outages
+                         WHERE clan_tag = ?
+                           AND service_name = ?
+                           AND started_at <= ?
+                           AND (recovered_at IS NULL OR recovered_at >= ?);`,
+                    )
+                    .get(clanTag, serviceName, periodEndEpochSeconds, periodStartEpochSeconds);
+                return row?.outage_count ?? 0;
+            },
+        );
+    }
+
+    deleteRecoveredBefore(cutoffTimestampSeconds: number): number {
+        return runRepoQuery(
+            REPO_NAME,
+            'delete expired recovered synchronization outages',
+            { cutoffTimestampSeconds },
+            () => {
+                const result = getConnection(this.source)
+                    .prepare<[number]>(
+                        `DELETE FROM sync_outages
+                         WHERE recovered_at IS NOT NULL
+                           AND recovered_at < ?;`,
+                    )
+                    .run(cutoffTimestampSeconds);
+                return result.changes;
+            },
+        );
+    }
 }

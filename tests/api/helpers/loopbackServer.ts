@@ -2,6 +2,8 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import https from 'node:https';
 import { type AddressInfo } from 'node:net';
 
+import { Agent, type Dispatcher } from 'undici';
+
 import { createSelfSignedLoopbackCert } from './selfSignedCert.js';
 
 export interface RecordedRequest {
@@ -19,6 +21,8 @@ export type LoopbackHandler = (
 export interface LoopbackServer {
     readonly baseUrl: string;
     readonly requests: readonly RecordedRequest[];
+    readonly tlsCert?: string;
+    readonly trustedDispatcher?: Dispatcher;
     close(): Promise<void>;
 }
 
@@ -43,9 +47,19 @@ export async function startLoopbackServer(
     };
 
     const useTls = options?.tls ?? false;
-    const server = useTls
-        ? https.createServer(createSelfSignedLoopbackCert(), listener)
-        : http.createServer(listener);
+    const tlsCredentials = useTls ? createSelfSignedLoopbackCert() : undefined;
+    const server =
+        tlsCredentials !== undefined
+            ? https.createServer(tlsCredentials, listener)
+            : http.createServer(listener);
+    const trustedAgent =
+        tlsCredentials !== undefined
+            ? new Agent({
+                  connect: {
+                      ca: tlsCredentials.cert,
+                  },
+              })
+            : undefined;
 
     await new Promise<void>((resolve, reject) => {
         server.once('error', reject);
@@ -62,7 +76,12 @@ export async function startLoopbackServer(
     return {
         baseUrl,
         requests,
+        ...(tlsCredentials !== undefined ? { tlsCert: tlsCredentials.cert } : {}),
+        ...(trustedAgent !== undefined ? { trustedDispatcher: trustedAgent } : {}),
         async close(): Promise<void> {
+            if (trustedAgent !== undefined) {
+                await trustedAgent.close();
+            }
             server.closeAllConnections();
             await new Promise<void>((resolve, reject) => {
                 server.close((err) => {

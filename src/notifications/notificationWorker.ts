@@ -190,6 +190,8 @@ export class NotificationWorker implements WakeableNotificationWorker {
         let remaining = this.batchSize;
 
         while (remaining > 0 && !this.shouldStop(signal)) {
+            this.cancelSupersededSyncOutagePairs();
+
             const notifications = this.notificationRepo.getPending(
                 remaining,
                 this.clock.nowEpochSeconds(),
@@ -311,6 +313,24 @@ export class NotificationWorker implements WakeableNotificationWorker {
             this.logger?.info(
                 { cancelled, nowEpochSeconds },
                 '[NotificationWorker] Cancelled expired pending notifications',
+            );
+        }
+    }
+
+    private cancelSupersededSyncOutagePairs(): void {
+        const result = this.notificationRepo.cancelSupersededSyncOutagePairs();
+        if (
+            result.cancelledFailures > 0 ||
+            result.cancelledFailureDestinations > 0 ||
+            result.cancelledRecoveries > 0
+        ) {
+            this.logger?.info(
+                {
+                    cancelledFailures: result.cancelledFailures,
+                    cancelledFailureDestinations: result.cancelledFailureDestinations,
+                    cancelledRecoveries: result.cancelledRecoveries,
+                },
+                '[NotificationWorker] Cancelled superseded SyncFailureEvent/SyncRecoveryEvent pairs',
             );
         }
     }

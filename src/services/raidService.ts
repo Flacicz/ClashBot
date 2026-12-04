@@ -1,8 +1,9 @@
-import type {
-    ClanRaid,
-    ClashOfClansApi,
-    CompleteRaidData,
-    PlayerRaidSnapshot,
+import {
+    DEFAULT_RAID_SEASONS_LIMIT,
+    type ClanRaid,
+    type ClashOfClansApi,
+    type CompleteRaidData,
+    type PlayerRaidSnapshot,
 } from '../api/models.js';
 import { SystemClock, type Clock } from '../common/clock.js';
 import { AbortError, isAbortError } from '../common/errors.js';
@@ -24,7 +25,14 @@ import type { SyncService } from './syncService.js';
 
 export const RAID_SERVICE_NAME: SyncServiceName = 'RaidService';
 
-export type RaidApiClient = Pick<ClashOfClansApi, 'getCompleteRaidData'>;
+/**
+ * Maximum age (in seconds) of a previously unobserved ended raid season (`index = 0`)
+ * for which `raids_ended` is still emitted normally. Older unobserved seasons are
+ * backfilled quietly via `recordSkipped`.
+ */
+export const RAID_ENDED_REPORT_FRESHNESS_WINDOW_SECONDS = 86_400;
+
+export type RaidApiClient = Pick<ClashOfClansApi, 'getCompleteRaidData' | 'getCompleteRaidSeasons'>;
 
 function errorMessageOf(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
@@ -46,12 +54,26 @@ interface GeneratedRaidEvents {
     readonly skippedEvents: ApplicationEvent[];
 }
 
-function generateEvents(
+function deduplicateRaidSeasons(seasons: readonly CompleteRaidData[]): readonly CompleteRaidData[] {
+    const seenStartTimes = new Set<number>();
+    const unique: CompleteRaidData[] = [];
+    for (const season of seasons) {
+        if (seenStartTimes.has(season.clanRaid.startTime)) {
+            continue;
+        }
+        seenStartTimes.add(season.clanRaid.startTime);
+        unique.push(season);
+    }
+    return unique;
+}
+
+function generateLatestRaidEvents(
     clanTag: string,
     clanRaid: ClanRaid,
     reference: RaidReference,
     raidRepo: RaidRepo,
     nowEpochSeconds: number,
+    wasObservedOngoing: boolean,
 ): GeneratedRaidEvents {
     const events: ApplicationEvent[] = [];
     const skippedEvents: ApplicationEvent[] = [];
@@ -96,11 +118,20 @@ function generateEvents(
     }
 
     if (clanRaid.state === 'ended') {
-        events.push({
+        const endedEvent: ApplicationEvent = {
             type: APPLICATION_EVENT_TYPES.raidsEnded,
             clanTag,
             raidReference: reference,
-        });
+        };
+        const isStaleUnobservedEnded =
+            !wasObservedOngoing &&
+            nowEpochSeconds - clanRaid.endTime > RAID_ENDED_REPORT_FRESHNESS_WINDOW_SECONDS;
+
+        if (isStaleUnobservedEnded) {
+            skippedEvents.push(endedEvent);
+        } else {
+            events.push(endedEvent);
+        }
     }
 
     return { events, skippedEvents };
@@ -145,15 +176,31 @@ export class RaidService implements SyncService {
         }
     }
 
+    private async fetchRaidSeasons(
+        clanTag: string,
+        signal?: AbortSignal,
+    ): Promise<readonly CompleteRaidData[]> {
+        if (this.apiClient.getCompleteRaidSeasons !== undefined) {
+            return this.apiClient.getCompleteRaidSeasons(
+                clanTag,
+                signal,
+                DEFAULT_RAID_SEASONS_LIMIT,
+            );
+        }
+
+        const latest = await this.apiClient.getCompleteRaidData(clanTag, signal);
+        return latest === null ? [] : [latest];
+    }
+
     async updateData(clanTag: string, signal?: AbortSignal): Promise<SyncResult> {
         const serviceName = this.getServiceName();
         this.logger?.info({ service: serviceName, clanTag }, 'Starting capital raid data update');
 
         throwIfAborted(signal, serviceName);
 
-        let completeRaidData: CompleteRaidData | null;
+        let raidSeasons: readonly CompleteRaidData[];
         try {
-            completeRaidData = await this.apiClient.getCompleteRaidData(clanTag, signal);
+            raidSeasons = await this.fetchRaidSeasons(clanTag, signal);
         } catch (error: unknown) {
             if (isAbortError(error)) {
                 throw error;
@@ -168,7 +215,9 @@ export class RaidService implements SyncService {
 
         throwIfAborted(signal, serviceName);
 
-        if (completeRaidData === null) {
+        const uniqueSeasons = deduplicateRaidSeasons(raidSeasons);
+        const latestSeason = uniqueSeasons[0];
+        if (latestSeason === undefined) {
             this.logger?.info(
                 { service: serviceName, clanTag },
                 'No active or historical capital raid data for clan',
@@ -176,26 +225,61 @@ export class RaidService implements SyncService {
             return createSyncSuccess(serviceName, clanTag);
         }
 
-        const { clanRaid, playerRaidSnapshots } = completeRaidData;
-
         try {
             const syncResult = this.transactionManager.retryInTransaction(() => {
-                this.ensurePlayersExist(playerRaidSnapshots);
-
                 const nowEpochSeconds = this.clock.nowEpochSeconds();
-                const reference = this.raidRepo.saveCompleteRaidData(
-                    clanRaid,
-                    playerRaidSnapshots,
+                const existingLatestObservation = this.raidRepo.getRaidObservationByStartTime(
+                    latestSeason.clanRaid.clanTag,
+                    latestSeason.clanRaid.startTime,
+                );
+                const latestWasObservedOngoing =
+                    existingLatestObservation !== null &&
+                    existingLatestObservation.state === 'ongoing';
+
+                const events: ApplicationEvent[] = [];
+                const skippedEvents: ApplicationEvent[] = [];
+
+                // Save historical seasons (index > 0) oldest-first quietly without emitting reports.
+                for (let index = uniqueSeasons.length - 1; index >= 1; index -= 1) {
+                    const historicalSeason = uniqueSeasons[index];
+                    if (historicalSeason === undefined) {
+                        continue;
+                    }
+
+                    this.ensurePlayersExist(historicalSeason.playerRaidSnapshots);
+                    const historicalRef = this.raidRepo.saveCompleteRaidData(
+                        historicalSeason.clanRaid,
+                        historicalSeason.playerRaidSnapshots,
+                        nowEpochSeconds,
+                    );
+
+                    if (historicalSeason.clanRaid.state === 'ended') {
+                        skippedEvents.push({
+                            type: APPLICATION_EVENT_TYPES.raidsEnded,
+                            clanTag,
+                            raidReference: historicalRef,
+                        });
+                    }
+                }
+
+                // Save latest season (index = 0) and apply normal/quiet event rules.
+                this.ensurePlayersExist(latestSeason.playerRaidSnapshots);
+                const latestReference = this.raidRepo.saveCompleteRaidData(
+                    latestSeason.clanRaid,
+                    latestSeason.playerRaidSnapshots,
                     nowEpochSeconds,
                 );
 
-                const { events, skippedEvents } = generateEvents(
+                const latestGenerated = generateLatestRaidEvents(
                     clanTag,
-                    clanRaid,
-                    reference,
+                    latestSeason.clanRaid,
+                    latestReference,
                     this.raidRepo,
                     nowEpochSeconds,
+                    latestWasObservedOngoing,
                 );
+                skippedEvents.push(...latestGenerated.skippedEvents);
+                events.push(...latestGenerated.events);
 
                 if (skippedEvents.length > 0) {
                     this.domainEventRecorder.recordSkipped(skippedEvents);
@@ -212,7 +296,8 @@ export class RaidService implements SyncService {
                 {
                     service: serviceName,
                     clanTag,
-                    participantsCount: playerRaidSnapshots.length,
+                    seasonsCount: uniqueSeasons.length,
+                    participantsCount: latestSeason.playerRaidSnapshots.length,
                     eventsGenerated: syncResult.events.length,
                 },
                 'Successfully updated capital raid data',

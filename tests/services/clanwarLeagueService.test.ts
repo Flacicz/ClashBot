@@ -1,5 +1,3 @@
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
@@ -23,7 +21,9 @@ import {
     MigratorManager,
     NotificationRepo,
     RaidRepo,
+    RetryPolicy,
     SubscriptionRepo,
+    SyncOutageRepo,
     TransactionManager,
 } from '../../src/database/index.js';
 import {
@@ -39,10 +39,14 @@ import {
 } from '../../src/events/applicationEvents.js';
 import { NotificationService } from '../../src/notifications/index.js';
 import {
+    ClanManager,
     ClanwarLeagueService,
+    ClanwarService,
     SECONDS_PER_HOUR,
+    type ClanwarApiClient,
     type ClanwarLeagueApiClient,
 } from '../../src/services/index.js';
+import { startLoopbackServer } from '../api/helpers/loopbackServer.js';
 
 const REAL_MIGRATIONS_PATH = path.resolve(import.meta.dirname, '../../migrations');
 const CLAN_TAG = '#2PPLQ';
@@ -756,86 +760,88 @@ describe('ClanwarLeagueService', () => {
         clansRepo.insertMinimalClan(CLAN_TAG);
 
         let round2Available = false;
-        const server = http.createServer((req, res) => {
-            const sendJson = (status: number, body: unknown): void => {
-                res.statusCode = status;
-                res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify(body));
-            };
+        const server = await startLoopbackServer(
+            (req, res) => {
+                const sendJson = (status: number, body: unknown): void => {
+                    res.statusCode = status;
+                    res.setHeader('Content-Type', 'application/json');
+                    res.end(JSON.stringify(body));
+                };
 
-            switch (req.url) {
-                case '/clans/%232PPLQ/currentwar/leaguegroup':
-                    sendJson(200, {
-                        state: 'inWar',
-                        season: '2026-09',
-                        clans: [
-                            {
-                                tag: CLAN_TAG,
-                                members: [{ tag: '#P1', name: 'Alice', townHallLevel: 14 }],
-                            },
-                        ],
-                        rounds: [
-                            { warTags: ['#0', '#0'] },
-                            { warTags: ['#WAR_R2_TEMP_404'] },
-                            { warTags: ['#WAR_R3_OURS'] },
-                            { warTags: ['#0'] },
-                            { warTags: ['#WAR_R5_OURS'] },
-                        ],
-                    });
-                    return;
-
-                case '/clanwarleagues/wars/%23WAR_R2_TEMP_404':
-                    if (!round2Available) {
-                        sendJson(404, { reason: 'notFound' });
+                switch (req.url) {
+                    case '/clans/%232PPLQ/currentwar/leaguegroup':
+                        sendJson(200, {
+                            state: 'inWar',
+                            season: '2026-09',
+                            clans: [
+                                {
+                                    tag: CLAN_TAG,
+                                    members: [{ tag: '#P1', name: 'Alice', townHallLevel: 14 }],
+                                },
+                            ],
+                            rounds: [
+                                { warTags: ['#0', '#0'] },
+                                { warTags: ['#WAR_R2_TEMP_404'] },
+                                { warTags: ['#WAR_R3_OURS'] },
+                                { warTags: ['#0'] },
+                                { warTags: ['#WAR_R5_OURS'] },
+                            ],
+                        });
                         return;
-                    }
-                    sendJson(200, {
-                        state: 'warEnded',
-                        teamSize: 15,
-                        preparationStartTime: '20260902T000000.000Z',
-                        startTime: '20260903T000000.000Z',
-                        endTime: '20260904T000000.000Z',
-                        clan: { tag: CLAN_TAG, name: 'Home Clan', members: [] },
-                        opponent: { tag: '#OPP2', name: 'Opponent 2', members: [] },
-                    });
-                    return;
 
-                case '/clanwarleagues/wars/%23WAR_R3_OURS':
-                    sendJson(200, {
-                        state: 'warEnded',
-                        teamSize: 15,
-                        preparationStartTime: '20260903T000000.000Z',
-                        startTime: '20260904T000000.000Z',
-                        endTime: '20260905T000000.000Z',
-                        clan: { tag: CLAN_TAG, name: 'Home Clan', members: [] },
-                        opponent: { tag: '#OPP3', name: 'Opponent 3', members: [] },
-                    });
-                    return;
+                    case '/clanwarleagues/wars/%23WAR_R2_TEMP_404':
+                        if (!round2Available) {
+                            sendJson(404, { reason: 'notFound' });
+                            return;
+                        }
+                        sendJson(200, {
+                            state: 'warEnded',
+                            teamSize: 15,
+                            preparationStartTime: '20260902T000000.000Z',
+                            startTime: '20260903T000000.000Z',
+                            endTime: '20260904T000000.000Z',
+                            clan: { tag: CLAN_TAG, name: 'Home Clan', members: [] },
+                            opponent: { tag: '#OPP2', name: 'Opponent 2', members: [] },
+                        });
+                        return;
 
-                case '/clanwarleagues/wars/%23WAR_R5_OURS':
-                    sendJson(200, {
-                        state: 'inWar',
-                        teamSize: 15,
-                        preparationStartTime: '20260905T000000.000Z',
-                        startTime: '20260906T000000.000Z',
-                        endTime: '20260907T000000.000Z',
-                        clan: { tag: '#OPP5', name: 'Opponent 5', members: [] },
-                        opponent: { tag: CLAN_TAG, name: 'Home Clan', members: [] },
-                    });
-                    return;
+                    case '/clanwarleagues/wars/%23WAR_R3_OURS':
+                        sendJson(200, {
+                            state: 'warEnded',
+                            teamSize: 15,
+                            preparationStartTime: '20260903T000000.000Z',
+                            startTime: '20260904T000000.000Z',
+                            endTime: '20260905T000000.000Z',
+                            clan: { tag: CLAN_TAG, name: 'Home Clan', members: [] },
+                            opponent: { tag: '#OPP3', name: 'Opponent 3', members: [] },
+                        });
+                        return;
 
-                default:
-                    sendJson(404, { reason: 'notFound' });
-            }
-        });
+                    case '/clanwarleagues/wars/%23WAR_R5_OURS':
+                        sendJson(200, {
+                            state: 'inWar',
+                            teamSize: 15,
+                            preparationStartTime: '20260905T000000.000Z',
+                            startTime: '20260906T000000.000Z',
+                            endTime: '20260907T000000.000Z',
+                            clan: { tag: '#OPP5', name: 'Opponent 5', members: [] },
+                            opponent: { tag: CLAN_TAG, name: 'Home Clan', members: [] },
+                        });
+                        return;
 
-        await new Promise<void>((resolve) => {
-            server.listen(0, '127.0.0.1', resolve);
-        });
-        const address = server.address() as AddressInfo;
+                    default:
+                        sendJson(404, { reason: 'notFound' });
+                }
+            },
+            { tls: true },
+        );
+
         const apiClient = new CocApiClient({
             token: 'test-token',
-            baseUrl: `http://127.0.0.1:${String(address.port)}`,
+            baseUrl: server.baseUrl,
+            ...(server.trustedDispatcher !== undefined
+                ? { dispatcher: server.trustedDispatcher }
+                : {}),
         });
 
         try {
@@ -879,15 +885,7 @@ describe('ClanwarLeagueService', () => {
             ]);
         } finally {
             await apiClient.close();
-            await new Promise<void>((resolve, reject) => {
-                server.close((err) => {
-                    if (err) {
-                        reject(err);
-                    } else {
-                        resolve();
-                    }
-                });
-            });
+            await server.close();
         }
     });
 
@@ -1043,33 +1041,35 @@ describe('ClanwarLeagueService', () => {
                 },
             };
 
-            const server = http.createServer((req, res) => {
-                const sendJson = (status: number, body: unknown): void => {
-                    res.statusCode = status;
-                    res.setHeader('Content-Type', 'application/json');
-                    res.end(JSON.stringify(body));
-                };
+            const server = await startLoopbackServer(
+                (req, res) => {
+                    const sendJson = (status: number, body: unknown): void => {
+                        res.statusCode = status;
+                        res.setHeader('Content-Type', 'application/json');
+                        res.end(JSON.stringify(body));
+                    };
 
-                switch (req.url) {
-                    case '/clans/%23CLAN_A/currentwar/leaguegroup':
-                    case '/clans/%23CLAN_B/currentwar/leaguegroup':
-                        sendJson(200, leagueGroupBody);
-                        return;
-                    case '/clanwarleagues/wars/%23WAR_AB':
-                        sendJson(200, sharedCwlWarBody);
-                        return;
-                    default:
-                        sendJson(404, { reason: 'notFound' });
-                }
-            });
+                    switch (req.url) {
+                        case '/clans/%23CLAN_A/currentwar/leaguegroup':
+                        case '/clans/%23CLAN_B/currentwar/leaguegroup':
+                            sendJson(200, leagueGroupBody);
+                            return;
+                        case '/clanwarleagues/wars/%23WAR_AB':
+                            sendJson(200, sharedCwlWarBody);
+                            return;
+                        default:
+                            sendJson(404, { reason: 'notFound' });
+                    }
+                },
+                { tls: true },
+            );
 
-            await new Promise<void>((resolve) => {
-                server.listen(0, '127.0.0.1', resolve);
-            });
-            const address = server.address() as AddressInfo;
             const apiClient = new CocApiClient({
                 token: 'test-token',
-                baseUrl: `http://127.0.0.1:${String(address.port)}`,
+                baseUrl: server.baseUrl,
+                ...(server.trustedDispatcher !== undefined
+                    ? { dispatcher: server.trustedDispatcher }
+                    : {}),
             });
 
             try {
@@ -1235,15 +1235,7 @@ describe('ClanwarLeagueService', () => {
                 ).toBe(true);
             } finally {
                 await apiClient.close();
-                await new Promise<void>((resolve, reject) => {
-                    server.close((err) => {
-                        if (err) {
-                            reject(err);
-                        } else {
-                            resolve();
-                        }
-                    });
-                });
+                await server.close();
             }
         },
     );
@@ -1508,5 +1500,948 @@ describe('ClanwarLeagueService', () => {
         expect(rows[0]?.message_text).toContain('по данным на 21:00 (UTC+3)');
         expect(rows[1]?.message_text).toContain('Ещё не атаковали (2): Bob (#P2), Bob (#P3)');
         expect(rows[1]?.message_text).toContain('по данным на 02:00 (UTC+3)');
+    });
+
+    it('upgrades a war previously stored by ClanwarService (regular -> cwl) without polluting regular analytics', async () => {
+        const {
+            db,
+            clock,
+            clansRepo,
+            clanwarRepo,
+            leagueRepo,
+            subscriptionRepo,
+            domainEventsRepo,
+            apiClient,
+            service,
+        } = setup(1_700_050_000);
+
+        clansRepo.insertMinimalClan(CLAN_TAG);
+        const txManager = new TransactionManager(db);
+        const recorder = new DomainEventRecorder(
+            new DomainEventPayloadSerializer(),
+            subscriptionRepo,
+            domainEventsRepo,
+        );
+
+        // Two legitimate completed regular wars before and after the overlapping war
+        const olderRegular = clanwarRepo.saveCompleteClanwarData(
+            {
+                warUID: 'regular-older',
+                clanTag: CLAN_TAG,
+                state: 'warEnded',
+                warType: WAR_TYPES.regular,
+                teamSize: 15,
+                attacksPerMember: 2,
+                preparationStartTime: 1_700_001_000,
+                startTime: 1_700_002_000,
+                endTime: 1_700_003_000,
+                seasonId: null,
+                roundNumber: null,
+            },
+            makeCwlWar({
+                opponentTag: '#REG-OLD',
+                warUID: 'regular-older',
+                state: 'warEnded',
+                preparationStartTime: 1_700_001_000,
+                startTime: 1_700_002_000,
+                endTime: 1_700_003_000,
+            }).clans,
+            [],
+            [[], []],
+            1_700_003_100,
+        );
+        const currentRegular = clanwarRepo.saveCompleteClanwarData(
+            {
+                warUID: 'regular-current',
+                clanTag: CLAN_TAG,
+                state: 'warEnded',
+                warType: WAR_TYPES.regular,
+                teamSize: 15,
+                attacksPerMember: 2,
+                preparationStartTime: 1_700_030_000,
+                startTime: 1_700_031_000,
+                endTime: 1_700_032_000,
+                seasonId: null,
+                roundNumber: null,
+            },
+            makeCwlWar({
+                opponentTag: '#REG-CUR',
+                warUID: 'regular-current',
+                state: 'warEnded',
+                preparationStartTime: 1_700_030_000,
+                startTime: 1_700_031_000,
+                endTime: 1_700_032_000,
+            }).clans,
+            [],
+            [[], []],
+            1_700_032_100,
+        );
+
+        const sharedWarUID = `${CLAN_TAG}_${CLAN_TAG}_#CWL-OPP_20261202T100000`;
+        const cwlRound = makeCwlWar({
+            opponentTag: '#CWL-OPP',
+            warUID: sharedWarUID,
+            state: 'warEnded',
+            roundNumber: 2,
+            preparationStartTime: 1_700_010_000,
+            startTime: 1_700_015_000,
+            endTime: 1_700_020_000,
+        });
+
+        // 1. Regular ClanwarService discovers the war first and stores it as regular
+        const regularApiClient: ClanwarApiClient = {
+            getCompleteClanwarData: () =>
+                Promise.resolve({
+                    clanwar: {
+                        ...cwlRound.clanwar,
+                        state: 'inWar',
+                        warType: WAR_TYPES.regular,
+                        teamSize: 15,
+                        attacksPerMember: 2,
+                        startTime: 0,
+                        endTime: 0,
+                        seasonId: null,
+                        roundNumber: null,
+                    },
+                    clans: cwlRound.clans,
+                    attacks: cwlRound.attacks,
+                    members: cwlRound.members,
+                }),
+        };
+        const regularService = new ClanwarService(
+            clanwarRepo,
+            regularApiClient,
+            txManager,
+            recorder,
+            clock,
+        );
+        const regularResult = await regularService.updateData(CLAN_TAG);
+        expect(regularResult.successFlag).toBe(true);
+
+        // 2. ClanwarLeagueService rediscovers the same war_uid and upgrades it to CWL
+        apiClient.leagueData = {
+            clanwarsLeagueSeason: { clanTag: CLAN_TAG, seasonId: '2026-12' },
+            clanwarsLeagueMembers: [],
+            warDetails: [
+                {
+                    ...cwlRound,
+                    clanwar: {
+                        ...cwlRound.clanwar,
+                        teamSize: 30,
+                        attacksPerMember: 1,
+                    },
+                },
+            ],
+        };
+        const cwlResult = await service.updateData(CLAN_TAG);
+        expect(cwlResult.successFlag).toBe(true);
+        expect(cwlResult.events).toHaveLength(1);
+        const endedEvent = cwlResult.events[0];
+        if (endedEvent?.type !== APPLICATION_EVENT_TYPES.cwlRoundEnded) {
+            throw new Error('Expected cwlRoundEnded event');
+        }
+
+        // Metadata was upgraded in-place on the same row
+        const upgradedRow = db.connection
+            .prepare<
+                [string],
+                {
+                    war_id: number;
+                    state: string;
+                    war_type: string;
+                    team_size: number;
+                    attacks_per_member: number;
+                    start_time: number;
+                    end_time: number;
+                    season_id: number | null;
+                    round_number: number | null;
+                    is_complete: number;
+                }
+            >(
+                `SELECT war_id, state, war_type, team_size, attacks_per_member,
+                        start_time, end_time, season_id, round_number, is_complete
+                 FROM wars WHERE war_uid = ?;`,
+            )
+            .get(sharedWarUID);
+        expect(upgradedRow).toEqual({
+            war_id: endedEvent.warReference.warId,
+            state: 'warEnded',
+            war_type: WAR_TYPES.cwl,
+            team_size: 30,
+            attacks_per_member: 1,
+            start_time: 1_700_015_000,
+            end_time: 1_700_020_000,
+            season_id: endedEvent.cwlSeasonId,
+            round_number: 2,
+            is_complete: 1,
+        });
+
+        expect(leagueRepo.getRoundInfo(endedEvent.warReference)).toEqual({
+            season: String(endedEvent.cwlSeasonId),
+            roundNumber: 2,
+        });
+        expect(leagueRepo.getSeasonProgressSummary(CLAN_TAG, endedEvent.cwlSeasonId)).toEqual({
+            seasonLabel: '2026-12',
+            completedRounds: 1,
+            victories: 1,
+            defeats: 0,
+            draws: 0,
+            totalStars: 3,
+        });
+
+        // Regular war history and analytics are completely clean
+        expect(clanwarRepo.getPreviousClanwars(currentRegular, 5).map((r) => r.warId)).toEqual([
+            olderRegular.warId,
+        ]);
+        expect(clanwarRepo.countSkippedIncompleteClanwars(currentRegular, 5)).toBe(0);
+        expect(clanwarRepo.getLatestCompletedRegularWar(CLAN_TAG)?.warId).toBe(
+            currentRegular.warId,
+        );
+        expect(clanwarRepo.getLatestCompletedRegularWarReference(CLAN_TAG)?.reference.warId).toBe(
+            currentRegular.warId,
+        );
+    });
+
+    it('corrects CWL round_number when a subsequent league sync provides the authoritative round index', async () => {
+        const { db, clansRepo, leagueRepo, apiClient, service } = setup(1_700_050_000);
+        clansRepo.insertMinimalClan(CLAN_TAG);
+
+        const baseRound = makeCwlWar({
+            opponentTag: '#CWL-OPP-FIX',
+            warUID: 'cwl-round-correction',
+            state: 'inWar',
+            roundNumber: 1,
+            preparationStartTime: 1_700_010_000,
+            startTime: 1_700_015_000,
+            endTime: 1_700_020_000,
+        });
+
+        apiClient.leagueData = {
+            clanwarsLeagueSeason: { clanTag: CLAN_TAG, seasonId: '2026-12' },
+            clanwarsLeagueMembers: [],
+            warDetails: [baseRound],
+        };
+        const firstSync = await service.updateData(CLAN_TAG);
+        expect(firstSync.successFlag).toBe(true);
+
+        // Next sync reports the corrected round_number = 4 and warEnded
+        apiClient.leagueData = {
+            clanwarsLeagueSeason: { clanTag: CLAN_TAG, seasonId: '2026-12' },
+            clanwarsLeagueMembers: [],
+            warDetails: [
+                {
+                    ...baseRound,
+                    roundNumber: 4,
+                    clanwar: {
+                        ...baseRound.clanwar,
+                        state: 'warEnded',
+                        roundNumber: 4,
+                    },
+                },
+            ],
+        };
+        const secondSync = await service.updateData(CLAN_TAG);
+        expect(secondSync.successFlag).toBe(true);
+
+        const endedEvent = secondSync.events[0];
+        if (endedEvent?.type !== APPLICATION_EVENT_TYPES.cwlRoundEnded) {
+            throw new Error('Expected cwlRoundEnded event');
+        }
+
+        expect(tableRowCount(db, 'wars')).toBe(1);
+        expect(leagueRepo.getRoundInfo(endedEvent.warReference)).toEqual({
+            season: String(endedEvent.cwlSeasonId),
+            roundNumber: 4,
+        });
+    });
+
+    it('rejects CWL league group or war round schema errors before any SQLite writes and events', async () => {
+        const {
+            db,
+            clock,
+            clansRepo,
+            clanwarRepo,
+            leagueRepo,
+            subscriptionRepo,
+            domainEventsRepo,
+        } = setup(1_790_000_000);
+        const txManager = new TransactionManager(db);
+        const recorder = new DomainEventRecorder(
+            new DomainEventPayloadSerializer(),
+            subscriptionRepo,
+            domainEventsRepo,
+        );
+
+        clansRepo.insertMinimalClan(CLAN_TAG);
+        subscriptionRepo.saveTelegramChat(-1001, 0, 'Players');
+        subscriptionRepo.subscribeToChat(-1001, 0, CLAN_TAG, 'players');
+
+        let scenario: 'bad-group-member' | 'bad-round-time' = 'bad-group-member';
+        const server = await startLoopbackServer(
+            (req, res) => {
+                const sendJson = (status: number, body: unknown): void => {
+                    res.statusCode = status;
+                    res.setHeader('Content-Type', 'application/json');
+                    res.end(JSON.stringify(body));
+                };
+
+                if (req.url === '/clans/%232PPLQ/currentwar/leaguegroup') {
+                    if (scenario === 'bad-group-member') {
+                        sendJson(200, {
+                            state: 'inWar',
+                            season: '2026-09',
+                            clans: [{ tag: CLAN_TAG, members: [{ name: 'No Tag' }] }],
+                            rounds: [{ warTags: ['#WAR1'] }],
+                        });
+                        return;
+                    }
+                    sendJson(200, {
+                        state: 'inWar',
+                        season: '2026-09',
+                        clans: [
+                            {
+                                tag: CLAN_TAG,
+                                members: [{ tag: '#P1', name: 'Alice', townHallLevel: 16 }],
+                            },
+                        ],
+                        rounds: [{ warTags: ['#WAR1'] }],
+                    });
+                    return;
+                }
+
+                if (req.url === '/clanwarleagues/wars/%23WAR1') {
+                    sendJson(200, {
+                        state: 'inWar',
+                        teamSize: 15,
+                        preparationStartTime: '20260901T000000.000Z',
+                        startTime: '20260902T000000.000Z',
+                        endTime: '00000000T00000',
+                        clan: { tag: CLAN_TAG, name: 'Home', members: [{ tag: '#P1' }] },
+                        opponent: { tag: '#OPP1', name: 'Opp', members: [{ tag: '#E1' }] },
+                    });
+                    return;
+                }
+
+                sendJson(404, { reason: 'notFound' });
+            },
+            { tls: true },
+        );
+
+        const apiClient = new CocApiClient({
+            token: 'test-token',
+            baseUrl: server.baseUrl,
+            ...(server.trustedDispatcher !== undefined
+                ? { dispatcher: server.trustedDispatcher }
+                : {}),
+        });
+
+        try {
+            const service = new ClanwarLeagueService(
+                clanwarRepo,
+                leagueRepo,
+                apiClient,
+                txManager,
+                recorder,
+                clock,
+            );
+
+            const groupErr = await service.updateData(CLAN_TAG);
+            expect(groupErr.successFlag).toBe(false);
+            expect(groupErr.events).toEqual([]);
+
+            scenario = 'bad-round-time';
+            const roundErr = await service.updateData(CLAN_TAG);
+            expect(roundErr.successFlag).toBe(false);
+            expect(roundErr.events).toEqual([]);
+
+            expect(tableRowCount(db, 'cwl_seasons')).toBe(0);
+            expect(tableRowCount(db, 'cwl_season_members')).toBe(0);
+            expect(tableRowCount(db, 'wars')).toBe(0);
+            expect(tableRowCount(db, 'war_clans')).toBe(0);
+            expect(tableRowCount(db, 'war_members')).toBe(0);
+            expect(tableRowCount(db, 'attacks')).toBe(0);
+            expect(tableRowCount(db, 'domain_events')).toBe(0);
+        } finally {
+            await apiClient.close();
+            await server.close();
+        }
+    });
+
+    it('skips already-completed warEnded rounds from DB on a 7-round CWL group while preserving original round numbers and polling active/incomplete rounds', async () => {
+        const {
+            db,
+            clock,
+            clansRepo,
+            clanwarRepo,
+            leagueRepo,
+            subscriptionRepo,
+            domainEventsRepo,
+        } = setup(1_790_000_000);
+        const txManager = new TransactionManager(db);
+        const recorder = new DomainEventRecorder(
+            new DomainEventPayloadSerializer(),
+            subscriptionRepo,
+            domainEventsRepo,
+        );
+
+        clansRepo.insertMinimalClan(CLAN_TAG);
+        subscriptionRepo.saveTelegramChat(-1001, 0, 'Players');
+        subscriptionRepo.subscribeToChat(-1001, 0, CLAN_TAG, 'players');
+
+        const roundStates: Record<number, 'warEnded' | 'inWar' | 'preparation'> = {
+            1: 'warEnded',
+            2: 'warEnded',
+            3: 'warEnded',
+            4: 'inWar',
+            5: 'preparation',
+        };
+        const roundStars: Record<number, number> = {
+            1: 35,
+            2: 33,
+            3: 31,
+            4: 18,
+            5: 0,
+            6: 0,
+        };
+        let round6Opened = false;
+
+        const server = await startLoopbackServer(
+            (req, res) => {
+                const sendJson = (status: number, body: unknown): void => {
+                    res.statusCode = status;
+                    res.setHeader('Content-Type', 'application/json');
+                    res.end(JSON.stringify(body));
+                };
+
+                if (req.url === '/clans/%232PPLQ/currentwar/leaguegroup') {
+                    sendJson(200, {
+                        state: 'inWar',
+                        season: '2026-10',
+                        clans: [
+                            {
+                                tag: CLAN_TAG,
+                                members: [{ tag: '#P1', name: 'Alice', townHallLevel: 16 }],
+                            },
+                        ],
+                        rounds: [
+                            { warTags: ['#R1_FOREIGN', '#R1_OURS'] },
+                            { warTags: ['#R2_FOREIGN', '#R2_OURS'] },
+                            { warTags: ['#R3_FOREIGN', '#R3_OURS'] },
+                            { warTags: ['#R4_FOREIGN', '#R4_OURS'] },
+                            { warTags: ['#R5_FOREIGN', '#R5_OURS'] },
+                            { warTags: round6Opened ? ['#R6_OURS'] : ['#0', '#0'] },
+                            { warTags: ['#0', '#0'] },
+                        ],
+                    });
+                    return;
+                }
+
+                const match = /^\/clanwarleagues\/wars\/%23R(\d)_(FOREIGN|OURS)$/.exec(
+                    req.url ?? '',
+                );
+                if (match !== null) {
+                    const roundNum = Number(match[1]);
+                    const kind = match[2];
+                    const state = roundStates[roundNum];
+                    if (state === undefined) {
+                        sendJson(404, { reason: 'notFound' });
+                        return;
+                    }
+                    const day = String(roundNum).padStart(2, '0');
+                    const nextDay = String(roundNum + 1).padStart(2, '0');
+                    const endDay = String(roundNum + 2).padStart(2, '0');
+                    sendJson(200, {
+                        state,
+                        teamSize: 15,
+                        preparationStartTime: `202610${day}T000000.000Z`,
+                        startTime: `202610${nextDay}T000000.000Z`,
+                        endTime: `202610${endDay}T000000.000Z`,
+                        clan: {
+                            tag: kind === 'OURS' ? CLAN_TAG : '#OTHER1',
+                            name: kind === 'OURS' ? 'Home Clan' : 'Other 1',
+                            clanLevel: 15,
+                            attacks: 10,
+                            stars: kind === 'OURS' ? (roundStars[roundNum] ?? 0) : 20,
+                            destructionPercentage: 75.5,
+                            members: [],
+                        },
+                        opponent: {
+                            tag: kind === 'OURS' ? `#OPP${String(roundNum)}` : '#OTHER2',
+                            name: kind === 'OURS' ? `Opp ${String(roundNum)}` : 'Other 2',
+                            clanLevel: 14,
+                            attacks: 10,
+                            stars: 22,
+                            destructionPercentage: 65.0,
+                            members: [],
+                        },
+                    });
+                    return;
+                }
+
+                sendJson(404, { reason: 'notFound' });
+            },
+            { tls: true },
+        );
+
+        const apiClient = new CocApiClient({
+            token: 'test-token',
+            baseUrl: server.baseUrl,
+            ...(server.trustedDispatcher !== undefined
+                ? { dispatcher: server.trustedDispatcher }
+                : {}),
+        });
+
+        try {
+            const service = new ClanwarLeagueService(
+                clanwarRepo,
+                leagueRepo,
+                apiClient,
+                txManager,
+                recorder,
+                clock,
+            );
+
+            // Cycle 1: polls rounds 1..5 (10 war requests: 2 per round)
+            const cycle1 = await service.updateData(CLAN_TAG);
+            expect(cycle1.successFlag).toBe(true);
+            const cycle1WarRequests = server.requests
+                .filter((r) => r.url.startsWith('/clanwarleagues/wars/'))
+                .map((r) => r.url);
+            expect(cycle1WarRequests).toHaveLength(10);
+            expect(
+                cycle1.events.filter((e) => e.type === APPLICATION_EVENT_TYPES.cwlRoundEnded),
+            ).toHaveLength(3);
+
+            // Mark round 2 as incomplete (is_complete = 0) to verify incomplete rows are NOT skipped
+            db.connection
+                .prepare(`UPDATE wars SET is_complete = 0 WHERE clan_tag = ? AND round_number = 2;`)
+                .run(CLAN_TAG);
+
+            // Transition round 4 -> warEnded, round 5 -> inWar, open round 6 -> preparation
+            roundStates[4] = 'warEnded';
+            roundStars[4] = 42;
+            roundStates[5] = 'inWar';
+            roundStars[5] = 15;
+            roundStates[6] = 'preparation';
+            round6Opened = true;
+
+            const reqOffsetBeforeCycle2 = server.requests.length;
+            const cycle2 = await service.updateData(CLAN_TAG);
+            expect(cycle2.successFlag).toBe(true);
+
+            const cycle2WarRequests = server.requests
+                .slice(reqOffsetBeforeCycle2)
+                .filter((r) => r.url.startsWith('/clanwarleagues/wars/'))
+                .map((r) => r.url);
+
+            // Rounds 1 and 3 are skipped (0 HTTP requests); round 2 (is_complete=0), 4, 5, 6 are polled
+            expect(cycle2WarRequests).toEqual([
+                '/clanwarleagues/wars/%23R2_FOREIGN',
+                '/clanwarleagues/wars/%23R2_OURS',
+                '/clanwarleagues/wars/%23R4_FOREIGN',
+                '/clanwarleagues/wars/%23R4_OURS',
+                '/clanwarleagues/wars/%23R5_FOREIGN',
+                '/clanwarleagues/wars/%23R5_OURS',
+                '/clanwarleagues/wars/%23R6_OURS',
+            ]);
+
+            // Verify round numbers preserved (CB-012) and round 4 updated to warEnded with 42 stars
+            const savedRounds = db.connection
+                .prepare<
+                    [string],
+                    { round_number: number; state: string; is_complete: number; stars: number }
+                >(
+                    `SELECT w.round_number, w.state, w.is_complete, wc.stars
+                     FROM wars AS w
+                     JOIN war_clans AS wc ON wc.war_id = w.war_id AND wc.side = 'home'
+                     WHERE w.clan_tag = ? AND w.war_type = 'cwl'
+                     ORDER BY w.round_number ASC;`,
+                )
+                .all(CLAN_TAG);
+            expect(savedRounds).toEqual([
+                { round_number: 1, state: 'warEnded', is_complete: 1, stars: 35 },
+                { round_number: 2, state: 'warEnded', is_complete: 1, stars: 33 },
+                { round_number: 3, state: 'warEnded', is_complete: 1, stars: 31 },
+                { round_number: 4, state: 'warEnded', is_complete: 1, stars: 42 },
+                { round_number: 5, state: 'inWar', is_complete: 0, stars: 15 },
+                { round_number: 6, state: 'preparation', is_complete: 0, stars: 0 },
+            ]);
+
+            // Cycle 3: rounds 1..4 are ALL skipped (only 3 war requests for rounds 5 and 6)
+            const reqOffsetBeforeCycle3 = server.requests.length;
+            const cycle3 = await service.updateData(CLAN_TAG);
+            expect(cycle3.successFlag).toBe(true);
+            const cycle3WarRequests = server.requests
+                .slice(reqOffsetBeforeCycle3)
+                .filter((r) => r.url.startsWith('/clanwarleagues/wars/'))
+                .map((r) => r.url);
+            expect(cycle3WarRequests).toEqual([
+                '/clanwarleagues/wars/%23R5_FOREIGN',
+                '/clanwarleagues/wars/%23R5_OURS',
+                '/clanwarleagues/wars/%23R6_OURS',
+            ]);
+        } finally {
+            await apiClient.close();
+            await server.close();
+        }
+    });
+
+    it('reuses per-cycle CWL warTag cache across clans in the same group in ClanManager.syncAll and clears it between cycles', async () => {
+        const CLAN_A = '#CLANA';
+        const CLAN_B = '#CLANB';
+
+        const {
+            db,
+            clock,
+            clansRepo,
+            clanwarRepo,
+            leagueRepo,
+            subscriptionRepo,
+            domainEventsRepo,
+        } = setup(1_790_000_000);
+        const txManager = new TransactionManager(db);
+        const syncOutageRepo = new SyncOutageRepo(db);
+        const recorder = new DomainEventRecorder(
+            new DomainEventPayloadSerializer(),
+            subscriptionRepo,
+            domainEventsRepo,
+        );
+
+        clansRepo.insertMinimalClan(CLAN_A);
+        clansRepo.insertMinimalClan(CLAN_B);
+        subscriptionRepo.saveTelegramChat(-2001, 0, 'Players A');
+        subscriptionRepo.saveTelegramChat(-2002, 0, 'Players B');
+        subscriptionRepo.subscribeToChat(-2001, 0, CLAN_A, 'players');
+        subscriptionRepo.subscribeToChat(-2002, 0, CLAN_B, 'players');
+
+        let round2State: 'inWar' | 'warEnded' = 'inWar';
+        let round2ClanAStars = 12;
+        let round2ClanBStars = 14;
+        let round3State: 'preparation' | 'inWar' = 'preparation';
+
+        const server = await startLoopbackServer(
+            (req, res) => {
+                const sendJson = (status: number, body: unknown): void => {
+                    res.statusCode = status;
+                    res.setHeader('Content-Type', 'application/json');
+                    res.end(JSON.stringify(body));
+                };
+
+                if (
+                    req.url === '/clans/%23CLANA/currentwar/leaguegroup' ||
+                    req.url === '/clans/%23CLANB/currentwar/leaguegroup'
+                ) {
+                    sendJson(200, {
+                        state: 'inWar',
+                        season: '2026-10',
+                        clans: [
+                            {
+                                tag: CLAN_A,
+                                members: [{ tag: '#PA1', name: 'Alpha', townHallLevel: 16 }],
+                            },
+                            {
+                                tag: CLAN_B,
+                                members: [{ tag: '#PB1', name: 'Beta', townHallLevel: 16 }],
+                            },
+                        ],
+                        rounds: [
+                            { warTags: ['#FOREIGN_R1', '#AB_R1'] },
+                            { warTags: ['#FOREIGN_R2', '#B_R2', '#A_R2'] },
+                            { warTags: ['#A_R3', '#B_R3'] },
+                        ],
+                    });
+                    return;
+                }
+
+                switch (req.url) {
+                    case '/clanwarleagues/wars/%23FOREIGN_R1':
+                        sendJson(200, {
+                            state: 'warEnded',
+                            teamSize: 15,
+                            preparationStartTime: '20261001T000000.000Z',
+                            startTime: '20261002T000000.000Z',
+                            endTime: '20261003T000000.000Z',
+                            clan: { tag: '#OTHER1', name: 'Other 1', members: [] },
+                            opponent: { tag: '#OTHER2', name: 'Other 2', members: [] },
+                        });
+                        return;
+
+                    case '/clanwarleagues/wars/%23AB_R1':
+                        sendJson(200, {
+                            state: 'warEnded',
+                            teamSize: 15,
+                            preparationStartTime: '20261001T000000.000Z',
+                            startTime: '20261002T000000.000Z',
+                            endTime: '20261003T000000.000Z',
+                            clan: {
+                                tag: CLAN_A,
+                                name: 'Clan A',
+                                clanLevel: 15,
+                                attacks: 15,
+                                stars: 40,
+                                destructionPercentage: 92.5,
+                                members: [],
+                            },
+                            opponent: {
+                                tag: CLAN_B,
+                                name: 'Clan B',
+                                clanLevel: 14,
+                                attacks: 14,
+                                stars: 35,
+                                destructionPercentage: 84.0,
+                                members: [],
+                            },
+                        });
+                        return;
+
+                    case '/clanwarleagues/wars/%23FOREIGN_R2':
+                        sendJson(200, {
+                            state: round2State,
+                            teamSize: 15,
+                            preparationStartTime: '20261002T000000.000Z',
+                            startTime: '20261003T000000.000Z',
+                            endTime: '20261004T000000.000Z',
+                            clan: { tag: '#OTHER3', name: 'Other 3', members: [] },
+                            opponent: { tag: '#OTHER4', name: 'Other 4', members: [] },
+                        });
+                        return;
+
+                    case '/clanwarleagues/wars/%23B_R2':
+                        sendJson(200, {
+                            state: round2State,
+                            teamSize: 15,
+                            preparationStartTime: '20261002T000000.000Z',
+                            startTime: '20261003T000000.000Z',
+                            endTime: '20261004T000000.000Z',
+                            clan: {
+                                tag: CLAN_B,
+                                name: 'Clan B',
+                                clanLevel: 14,
+                                attacks: 10,
+                                stars: round2ClanBStars,
+                                destructionPercentage: 60.0,
+                                members: [],
+                            },
+                            opponent: {
+                                tag: '#OTHER5',
+                                name: 'Other 5',
+                                clanLevel: 13,
+                                attacks: 9,
+                                stars: 11,
+                                destructionPercentage: 55.0,
+                                members: [],
+                            },
+                        });
+                        return;
+
+                    case '/clanwarleagues/wars/%23A_R2':
+                        sendJson(200, {
+                            state: round2State,
+                            teamSize: 15,
+                            preparationStartTime: '20261002T000000.000Z',
+                            startTime: '20261003T000000.000Z',
+                            endTime: '20261004T000000.000Z',
+                            clan: {
+                                tag: CLAN_A,
+                                name: 'Clan A',
+                                clanLevel: 15,
+                                attacks: 10,
+                                stars: round2ClanAStars,
+                                destructionPercentage: 62.0,
+                                members: [],
+                            },
+                            opponent: {
+                                tag: '#OTHER6',
+                                name: 'Other 6',
+                                clanLevel: 13,
+                                attacks: 8,
+                                stars: 10,
+                                destructionPercentage: 50.0,
+                                members: [],
+                            },
+                        });
+                        return;
+
+                    case '/clanwarleagues/wars/%23A_R3':
+                        sendJson(200, {
+                            state: round3State,
+                            teamSize: 15,
+                            preparationStartTime: '20261003T000000.000Z',
+                            startTime: '20261004T000000.000Z',
+                            endTime: '20261005T000000.000Z',
+                            clan: { tag: CLAN_A, name: 'Clan A', members: [] },
+                            opponent: { tag: '#OTHER7', name: 'Other 7', members: [] },
+                        });
+                        return;
+
+                    case '/clanwarleagues/wars/%23B_R3':
+                        sendJson(200, {
+                            state: round3State,
+                            teamSize: 15,
+                            preparationStartTime: '20261003T000000.000Z',
+                            startTime: '20261004T000000.000Z',
+                            endTime: '20261005T000000.000Z',
+                            clan: { tag: CLAN_B, name: 'Clan B', members: [] },
+                            opponent: { tag: '#OTHER8', name: 'Other 8', members: [] },
+                        });
+                        return;
+
+                    default:
+                        sendJson(404, { reason: 'notFound' });
+                }
+            },
+            { tls: true },
+        );
+
+        const apiClient = new CocApiClient({
+            token: 'test-token',
+            baseUrl: server.baseUrl,
+            ...(server.trustedDispatcher !== undefined
+                ? { dispatcher: server.trustedDispatcher }
+                : {}),
+        });
+
+        const controller = new AbortController();
+        const cycleIntervalMs = 15 * 60 * 1000;
+
+        try {
+            const leagueService = new ClanwarLeagueService(
+                clanwarRepo,
+                leagueRepo,
+                apiClient,
+                txManager,
+                recorder,
+                clock,
+            );
+            const manager = new ClanManager(
+                [leagueService],
+                clansRepo,
+                syncOutageRepo,
+                txManager,
+                recorder,
+                {
+                    clock,
+                    cycleIntervalMs,
+                    retryPolicy: new RetryPolicy({
+                        maxAttempts: 1,
+                        initialDelayMs: 0,
+                        maxDelayMs: 0,
+                    }),
+                },
+            );
+
+            const waitForSleep = async (targetPendingSleeps = 1): Promise<void> => {
+                for (let tick = 0; tick < 500; tick += 1) {
+                    if (clock.pendingSleepCount() >= targetPendingSleeps) {
+                        return;
+                    }
+                    await new Promise<void>((resolve) => {
+                        setTimeout(resolve, 5);
+                    });
+                }
+                throw new Error('Timed out waiting for ClanManager to finish sync cycle');
+            };
+
+            const syncPromise = manager.syncAll(controller.signal);
+
+            // Wait for Cycle 1 to finish both clans and enter sleep
+            await waitForSleep(1);
+
+            const cycle1WarUrls = server.requests
+                .filter((r) => r.url.startsWith('/clanwarleagues/wars/'))
+                .map((r) => r.url);
+
+            // Each warTag in Cycle 1 was requested over HTTP strictly ONCE across both clans!
+            expect(cycle1WarUrls).toEqual([
+                '/clanwarleagues/wars/%23FOREIGN_R1',
+                '/clanwarleagues/wars/%23AB_R1',
+                '/clanwarleagues/wars/%23FOREIGN_R2',
+                '/clanwarleagues/wars/%23B_R2',
+                '/clanwarleagues/wars/%23A_R2',
+                '/clanwarleagues/wars/%23A_R3',
+                '/clanwarleagues/wars/%23B_R3',
+            ]);
+
+            // Both clans saved their own isolated projection of Round 1 (#CLANA vs #CLANB)
+            const round1Rows = db.connection
+                .prepare<
+                    [],
+                    { clan_tag: string; home_tag: string; opp_tag: string; stars: number }
+                >(
+                    `SELECT w.clan_tag, home.clan_tag AS home_tag, opp.clan_tag AS opp_tag, home.stars
+                     FROM wars AS w
+                     JOIN war_clans AS home ON home.war_id = w.war_id AND home.side = 'home'
+                     JOIN war_clans AS opp ON opp.war_id = w.war_id AND opp.side = 'opponent'
+                     WHERE w.round_number = 1
+                     ORDER BY w.clan_tag ASC;`,
+                )
+                .all();
+            expect(round1Rows).toEqual([
+                { clan_tag: CLAN_A, home_tag: CLAN_A, opp_tag: CLAN_B, stars: 40 },
+                { clan_tag: CLAN_B, home_tag: CLAN_B, opp_tag: CLAN_A, stars: 35 },
+            ]);
+
+            // Mutate active rounds before Cycle 2
+            round2State = 'warEnded';
+            round2ClanAStars = 41;
+            round2ClanBStars = 38;
+            round3State = 'inWar';
+
+            const reqOffsetBeforeCycle2 = server.requests.length;
+
+            // Advance clock to trigger Cycle 2
+            clock.advance(cycleIntervalMs);
+            await waitForSleep(1);
+
+            const cycle2WarUrls = server.requests
+                .slice(reqOffsetBeforeCycle2)
+                .filter((r) => r.url.startsWith('/clanwarleagues/wars/'))
+                .map((r) => r.url);
+
+            // Cycle 2:
+            // - Round 1 (#FOREIGN_R1, #AB_R1) is completely skipped via DB for BOTH clans (0 HTTP calls)
+            // - Round 2 & Round 3 were active in Cycle 1, so cache clear forces fresh HTTP fetches
+            // - Within Cycle 2, #FOREIGN_R2, #B_R2, #A_R3 are AGAIN deduplicated across Clan A & Clan B!
+            expect(cycle2WarUrls).toEqual([
+                '/clanwarleagues/wars/%23FOREIGN_R2',
+                '/clanwarleagues/wars/%23B_R2',
+                '/clanwarleagues/wars/%23A_R2',
+                '/clanwarleagues/wars/%23A_R3',
+                '/clanwarleagues/wars/%23B_R3',
+            ]);
+
+            // Both clans observed fresh Cycle 2 state for Round 2 (warEnded + updated stars) and Round 3 (inWar)
+            const cycle2Rows = db.connection
+                .prepare<
+                    [],
+                    {
+                        clan_tag: string;
+                        round_number: number;
+                        state: string;
+                        is_complete: number;
+                        stars: number;
+                    }
+                >(
+                    `SELECT w.clan_tag, w.round_number, w.state, w.is_complete, home.stars
+                     FROM wars AS w
+                     JOIN war_clans AS home ON home.war_id = w.war_id AND home.side = 'home'
+                     WHERE w.round_number IN (2, 3)
+                     ORDER BY w.clan_tag ASC, w.round_number ASC;`,
+                )
+                .all();
+            expect(cycle2Rows).toEqual([
+                { clan_tag: CLAN_A, round_number: 2, state: 'warEnded', is_complete: 1, stars: 41 },
+                { clan_tag: CLAN_A, round_number: 3, state: 'inWar', is_complete: 0, stars: 0 },
+                { clan_tag: CLAN_B, round_number: 2, state: 'warEnded', is_complete: 1, stars: 38 },
+                { clan_tag: CLAN_B, round_number: 3, state: 'inWar', is_complete: 0, stars: 0 },
+            ]);
+
+            controller.abort();
+            await syncPromise;
+        } finally {
+            controller.abort();
+            await apiClient.close();
+            await server.close();
+        }
     });
 });

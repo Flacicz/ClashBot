@@ -26,28 +26,55 @@ export function resolveConfigPath(
     return defaultPath;
 }
 
+function parseDotEnvValue(rawValue: string, lineNumber: number): string {
+    const trimmedValue = rawValue.trim();
+    if (trimmedValue.length === 0) {
+        return '';
+    }
+
+    const firstChar = trimmedValue[0];
+    if (firstChar === '"' || firstChar === "'") {
+        if (trimmedValue.length < 2 || !trimmedValue.endsWith(firstChar)) {
+            throw new ConfigError(`Unclosed quote in .env line ${String(lineNumber)}`, {
+                context: { lineNumber },
+            });
+        }
+        return trimmedValue.slice(1, -1);
+    }
+
+    return trimmedValue;
+}
+
 export function parseDotEnv(content: string): [string, string][] {
     const entries: [string, string][] = [];
-    const lines = content.split('\n');
+    const normalizedContent = content.startsWith('\uFEFF') ? content.slice(1) : content;
+    const lines = normalizedContent.split('\n');
 
     for (let i = 0; i < lines.length; i += 1) {
         const rawLine = lines[i] ?? '';
         const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+        const trimmedLine = line.trim();
         const lineNumber = i + 1;
 
-        if (line.length === 0 || line.startsWith('#')) {
+        if (trimmedLine.length === 0 || trimmedLine.startsWith('#')) {
             continue;
         }
 
         const separatorIndex = line.indexOf('=');
-        if (separatorIndex <= 0) {
+        if (separatorIndex === -1) {
             throw new ConfigError(`Malformed .env line ${String(lineNumber)}`, {
                 context: { lineNumber },
             });
         }
 
-        const key = line.slice(0, separatorIndex);
-        const value = line.slice(separatorIndex + 1);
+        const key = line.slice(0, separatorIndex).trim();
+        if (key.length === 0) {
+            throw new ConfigError(`Malformed .env line ${String(lineNumber)}`, {
+                context: { lineNumber },
+            });
+        }
+
+        const value = parseDotEnvValue(line.slice(separatorIndex + 1), lineNumber);
         entries.push([key, value]);
     }
 
@@ -73,17 +100,8 @@ export function loadDotEnv(envPath: string, targetEnv: NodeJS.ProcessEnv = proce
     }
 }
 
-export function loadConfig(configPath: string, options?: LoadConfigOptions): AppConfig {
-    const env = options?.env ?? process.env;
-    const shouldLoadDotEnv = options?.loadDotEnvFile ?? true;
-
+function parseJsonConfigFile(configPath: string) {
     const resolvedConfigPath = path.resolve(configPath);
-    if (shouldLoadDotEnv) {
-        const dotEnvPath = path.join(path.dirname(resolvedConfigPath), '.env');
-        if (fs.existsSync(dotEnvPath)) {
-            loadDotEnv(dotEnvPath, env);
-        }
-    }
 
     let rawJson: string;
     try {
@@ -116,6 +134,27 @@ export function loadConfig(configPath: string, options?: LoadConfigOptions): App
         });
     }
 
+    return jsonResult.data;
+}
+
+export function loadDatabasePathFromConfig(configPath: string): string {
+    return parseJsonConfigFile(configPath).database.path;
+}
+
+export function loadConfig(configPath: string, options?: LoadConfigOptions): AppConfig {
+    const env = options?.env ?? process.env;
+    const shouldLoadDotEnv = options?.loadDotEnvFile ?? true;
+
+    const resolvedConfigPath = path.resolve(configPath);
+    if (shouldLoadDotEnv) {
+        const dotEnvPath = path.join(path.dirname(resolvedConfigPath), '.env');
+        if (fs.existsSync(dotEnvPath)) {
+            loadDotEnv(dotEnvPath, env);
+        }
+    }
+
+    const jsonData = parseJsonConfigFile(configPath);
+
     const envResult = envSecretsSchema.safeParse({
         SUPERCELL_TOKEN: env.SUPERCELL_TOKEN,
         TELEGRAM_TOKEN: env.TELEGRAM_TOKEN,
@@ -130,13 +169,14 @@ export function loadConfig(configPath: string, options?: LoadConfigOptions): App
     }
 
     return {
-        useTunnel: jsonResult.data.api.use_tunnel,
-        tunnelBaseUrl: jsonResult.data.api.tunnel_base_url,
-        baseUrl: jsonResult.data.api.base_url,
-        databasePath: jsonResult.data.database.path,
-        migrationPath: jsonResult.data.database.migrations_path,
-        attackGuidesPath: jsonResult.data.telegram.attack_guides_path,
-        maxTrackedClans: jsonResult.data.limits.max_tracked_clans,
+        useTunnel: jsonData.api.use_tunnel,
+        tunnelBaseUrl: jsonData.api.tunnel_base_url,
+        baseUrl: jsonData.api.base_url,
+        databasePath: jsonData.database.path,
+        migrationPath: jsonData.database.migrations_path,
+        snapshotRetentionDays: jsonData.database.snapshot_retention_days,
+        attackGuidesPath: jsonData.telegram.attack_guides_path,
+        maxTrackedClans: jsonData.limits.max_tracked_clans,
         supercellToken: envResult.data.SUPERCELL_TOKEN,
         telegramToken: envResult.data.TELEGRAM_TOKEN,
     };

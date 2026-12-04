@@ -158,6 +158,11 @@ export interface ClanwarWarStats {
     readonly opponentClanName: string;
 }
 
+export interface ClanwarAnalyticsWindow {
+    readonly periodStart: number;
+    readonly periodEnd: number;
+}
+
 export interface ClanwarPlayerAttack {
     readonly playerTag: string;
     readonly stars: number;
@@ -231,9 +236,72 @@ const SAVE_CLANWAR_SQL = `
             WHEN wars.is_complete = 1 AND wars.state = 'warEnded' THEN wars.state
             ELSE excluded.state
         END,
+        war_type = CASE
+            WHEN wars.war_type = 'cwl' OR excluded.war_type = 'cwl' THEN 'cwl'
+            ELSE excluded.war_type
+        END,
+        team_size = CASE
+            WHEN excluded.team_size > 0
+                AND (
+                    wars.team_size <= 0
+                    OR excluded.war_type = 'cwl'
+                    OR wars.war_type <> 'cwl'
+                ) THEN excluded.team_size
+            ELSE wars.team_size
+        END,
+        attacks_per_member = CASE
+            WHEN excluded.attacks_per_member > 0
+                AND (
+                    wars.attacks_per_member <= 0
+                    OR excluded.war_type = 'cwl'
+                    OR wars.war_type <> 'cwl'
+                ) THEN excluded.attacks_per_member
+            ELSE wars.attacks_per_member
+        END,
+        preparation_start_time = CASE
+            WHEN excluded.preparation_start_time > 0
+                AND (
+                    wars.preparation_start_time <= 0
+                    OR excluded.war_type = 'cwl'
+                    OR wars.war_type <> 'cwl'
+                ) THEN excluded.preparation_start_time
+            ELSE wars.preparation_start_time
+        END,
+        start_time = CASE
+            WHEN COALESCE(excluded.start_time, 0) > 0
+                AND (
+                    COALESCE(wars.start_time, 0) <= 0
+                    OR excluded.war_type = 'cwl'
+                    OR wars.war_type <> 'cwl'
+                ) THEN excluded.start_time
+            ELSE wars.start_time
+        END,
+        end_time = CASE
+            WHEN COALESCE(excluded.end_time, 0) > 0
+                AND (
+                    COALESCE(wars.end_time, 0) <= 0
+                    OR excluded.war_type = 'cwl'
+                    OR wars.war_type <> 'cwl'
+                ) THEN excluded.end_time
+            ELSE wars.end_time
+        END,
+        season_id = CASE
+            WHEN excluded.war_type = 'cwl' THEN COALESCE(excluded.season_id, wars.season_id)
+            ELSE wars.season_id
+        END,
+        round_number = CASE
+            WHEN excluded.war_type = 'cwl' THEN COALESCE(excluded.round_number, wars.round_number)
+            ELSE wars.round_number
+        END,
         is_complete = MAX(wars.is_complete, excluded.is_complete),
         last_observed_at = excluded.last_observed_at
     RETURNING war_id;
+`;
+
+const GET_WAR_TYPE_SQL = `
+    SELECT war_type
+    FROM wars
+    WHERE war_id = ?;
 `;
 
 const SAVE_CLANWAR_DETAILS_SQL = `
@@ -576,7 +644,8 @@ const COUNT_SKIPPED_INCOMPLETE_CLANWARS_SQL = `
         SELECT
             war_id,
             clan_tag,
-            preparation_start_time
+            preparation_start_time,
+            end_time
         FROM wars
         WHERE war_id = ?
           AND clan_tag = ?
@@ -613,9 +682,50 @@ const COUNT_SKIPPED_INCOMPLETE_CLANWARS_SQL = `
       AND w.war_id <> cw.war_id
       AND w.preparation_start_time < cw.preparation_start_time
       AND (
+          CASE
+              WHEN ? IS NOT NULL THEN w.end_time <= ?
+              WHEN cw.end_time > 0 THEN w.end_time <= cw.end_time
+              ELSE 1
+          END
+      )
+      AND (
           wb.included_count < ?
           OR w.preparation_start_time >= wb.oldest_included_prep_time
       );
+`;
+
+const GET_CLANWAR_ANALYTICS_WINDOW_BOUNDS_SQL = `
+    WITH current_war AS (
+        SELECT
+            war_id,
+            clan_tag,
+            preparation_start_time,
+            end_time
+        FROM wars
+        WHERE war_id = ?
+          AND clan_tag = ?
+          AND war_type = 'regular'
+    ),
+    included_complete_wars AS (
+        SELECT w.preparation_start_time
+        FROM wars AS w
+        JOIN current_war AS cw
+            ON cw.clan_tag = w.clan_tag
+        WHERE w.war_type = 'regular'
+          AND w.state = 'warEnded'
+          AND w.is_complete = 1
+          AND w.war_id <> cw.war_id
+          AND w.preparation_start_time < cw.preparation_start_time
+        ORDER BY w.preparation_start_time DESC
+        LIMIT ?
+    )
+    SELECT
+        CASE
+            WHEN (SELECT COUNT(*) FROM included_complete_wars) < ? THEN 0
+            ELSE COALESCE((SELECT MIN(preparation_start_time) FROM included_complete_wars), 0)
+        END AS period_start,
+        cw.end_time AS period_end
+    FROM current_war AS cw;
 `;
 
 const GET_HOME_MEMBER_TAGS_SQL = `
@@ -833,6 +943,22 @@ export class ClanwarRepo {
                 error,
                 `[ClanwarRepo] Failed to save general clanwar info (clan_tag = ${clanwar.clanTag}, war_uid = ${clanwar.warUID})`,
                 { clanTag: clanwar.clanTag, warUID: clanwar.warUID },
+            );
+        }
+    }
+
+    getWarType(warId: number): WarType | null {
+        try {
+            const row = this.connection
+                .prepare<[number], { war_type: WarType }>(GET_WAR_TYPE_SQL)
+                .get(warId);
+
+            return row?.war_type ?? null;
+        } catch (error: unknown) {
+            throw toDatabaseError(
+                error,
+                `[ClanwarRepo] Failed to load war type (war_id = ${String(warId)})`,
+                { warId },
             );
         }
     }
@@ -1294,23 +1420,63 @@ export class ClanwarRepo {
         }
     }
 
-    countSkippedIncompleteClanwars(currentWar: ClanwarReference, limit: number): number {
+    countSkippedIncompleteClanwars(
+        currentWar: ClanwarReference,
+        limit: number,
+        nowEpochSeconds?: number,
+    ): number {
         if (limit <= 0) {
             return 0;
         }
 
+        const cutoff = nowEpochSeconds ?? null;
+
         try {
             const row = this.connection
-                .prepare<[number, string, number, number], { skipped_count: number }>(
-                    COUNT_SKIPPED_INCOMPLETE_CLANWARS_SQL,
-                )
-                .get(currentWar.warId, currentWar.clanTag, limit, limit);
+                .prepare<
+                    [number, string, number, number | null, number | null, number],
+                    { skipped_count: number }
+                >(COUNT_SKIPPED_INCOMPLETE_CLANWARS_SQL)
+                .get(currentWar.warId, currentWar.clanTag, limit, cutoff, cutoff, limit);
 
             return row?.skipped_count ?? 0;
         } catch (error: unknown) {
             throw toDatabaseError(
                 error,
                 `[ClanwarRepo] Failed to count skipped incomplete clanwars (clan_tag = ${currentWar.clanTag}, current_war_id = ${String(currentWar.warId)}, limit = ${String(limit)})`,
+                { clanTag: currentWar.clanTag, currentWarId: currentWar.warId, limit },
+            );
+        }
+    }
+
+    getClanwarAnalyticsWindowBounds(
+        currentWar: ClanwarReference,
+        limit: number,
+    ): ClanwarAnalyticsWindow | null {
+        if (limit <= 0) {
+            return null;
+        }
+
+        try {
+            const row = this.connection
+                .prepare<
+                    [number, string, number, number],
+                    { period_start: number; period_end: number }
+                >(GET_CLANWAR_ANALYTICS_WINDOW_BOUNDS_SQL)
+                .get(currentWar.warId, currentWar.clanTag, limit, limit);
+
+            if (row === undefined) {
+                return null;
+            }
+
+            return {
+                periodStart: row.period_start,
+                periodEnd: row.period_end,
+            };
+        } catch (error: unknown) {
+            throw toDatabaseError(
+                error,
+                `[ClanwarRepo] Failed to load clanwar analytics window bounds (clan_tag = ${currentWar.clanTag}, current_war_id = ${String(currentWar.warId)}, limit = ${String(limit)})`,
                 { clanTag: currentWar.clanTag, currentWarId: currentWar.warId, limit },
             );
         }

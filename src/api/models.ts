@@ -175,9 +175,63 @@ export interface CompleteClanwarsLeagueData {
     readonly warDetails: readonly CompleteClanwarsLeagueRoundData[];
 }
 
+export type CachedCwlWarRoundEntry =
+    { readonly kind: 'found'; readonly raw: unknown } | { readonly kind: 'not_found' };
+
+function normalizeWarTagKey(warTag: string): string {
+    const trimmed = warTag.trim();
+    const withPrefix = trimmed.startsWith('#') ? trimmed : `#${trimmed}`;
+    return withPrefix.toUpperCase();
+}
+
+export class CwlWarRoundCache {
+    private readonly entries = new Map<string, CachedCwlWarRoundEntry>();
+
+    get size(): number {
+        return this.entries.size;
+    }
+
+    has(warTag: string): boolean {
+        return this.entries.has(normalizeWarTagKey(warTag));
+    }
+
+    get(warTag: string): CachedCwlWarRoundEntry | undefined {
+        return this.entries.get(normalizeWarTagKey(warTag));
+    }
+
+    setFound(warTag: string, raw: unknown): void {
+        this.entries.set(normalizeWarTagKey(warTag), { kind: 'found', raw });
+    }
+
+    setNotFound(warTag: string): void {
+        this.entries.set(normalizeWarTagKey(warTag), { kind: 'not_found' });
+    }
+
+    clear(): void {
+        this.entries.clear();
+    }
+}
+
+export interface GetLeagueWarRoundOptions {
+    readonly roundCache?: CwlWarRoundCache;
+}
+
+export interface GetCompleteClanwarsLeagueDataOptions {
+    readonly completedRoundNumbers?:
+        ReadonlySet<number> | ((seasonId: string) => ReadonlySet<number>);
+    readonly roundCache?: CwlWarRoundCache;
+}
+
+export const DEFAULT_RAID_SEASONS_LIMIT = 4;
+
 export interface ClashOfClansApi {
     getCompleteClanData(clanTag: string, signal?: AbortSignal): Promise<CompleteClanData | null>;
     getCompleteRaidData(clanTag: string, signal?: AbortSignal): Promise<CompleteRaidData | null>;
+    getCompleteRaidSeasons?(
+        clanTag: string,
+        signal?: AbortSignal,
+        limit?: number,
+    ): Promise<CompleteRaidData[]>;
     getCompleteClanwarData(
         clanTag: string,
         signal?: AbortSignal,
@@ -185,10 +239,12 @@ export interface ClashOfClansApi {
     getCompleteClanwarsLeagueData(
         clanTag: string,
         signal?: AbortSignal,
+        options?: GetCompleteClanwarsLeagueDataOptions,
     ): Promise<CompleteClanwarsLeagueData | null>;
     getLeagueWarRound(
         warTag: string,
         targetClanTag: string,
         signal?: AbortSignal,
+        options?: GetLeagueWarRoundOptions,
     ): Promise<CompleteClanwarData | null>;
 }

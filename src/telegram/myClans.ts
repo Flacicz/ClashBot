@@ -1,4 +1,10 @@
+import {
+    STALE_DATA_THRESHOLD_SECONDS,
+    STALE_DATA_WARNING_TEXT,
+    formatRelativeAgeRu,
+} from '../common/compactPlayerList.js';
 import { escapeHtml } from '../common/formatUtils.js';
+import type { DestinationDeliveryHealth } from '../database/repos/notificationRepo.js';
 import type { ClanSubscriptionSummary } from '../database/repos/subscriptionRepo.js';
 import { formatPresetStatusLabel, resolveSynchronizedClanName } from './subscriptionSettings.js';
 
@@ -129,17 +135,90 @@ export function formatMyClansListText(pageSlice: PaginatedSlice<ClanSubscription
     return `${header}\n\n${lines.join('\n')}\n\nНажмите на клан ниже, чтобы открыть карточку.`;
 }
 
-export function formatClanCardText(summary: ClanSubscriptionSummary): string {
+export interface ClanCardFormatOptions {
+    readonly latestSnapshotCreatedAt: number | null;
+    readonly nowEpochSeconds: number;
+    readonly deliveryHealth?: DestinationDeliveryHealth | null;
+}
+
+function normalizeNonNegativeCount(value: number): number {
+    if (!Number.isFinite(value) || value <= 0) {
+        return 0;
+    }
+    return Math.trunc(value);
+}
+
+export function formatClanCardFreshnessLines(
+    latestSnapshotCreatedAt: number | null,
+    nowEpochSeconds: number,
+): readonly string[] {
+    if (
+        latestSnapshotCreatedAt === null ||
+        !Number.isFinite(latestSnapshotCreatedAt) ||
+        latestSnapshotCreatedAt <= 0
+    ) {
+        return ['Обновлено: нет данных'];
+    }
+
+    const ageSeconds = Math.max(
+        0,
+        Math.trunc(nowEpochSeconds) - Math.trunc(latestSnapshotCreatedAt),
+    );
+    const lines = [`Обновлено: ${formatRelativeAgeRu(latestSnapshotCreatedAt, nowEpochSeconds)}`];
+    if (ageSeconds > STALE_DATA_THRESHOLD_SECONDS) {
+        lines.push(STALE_DATA_WARNING_TEXT);
+    }
+
+    return lines;
+}
+
+export function formatDeliveryHealthLine(health: DestinationDeliveryHealth): string {
+    const failedCount = normalizeNonNegativeCount(health.failedCount);
+    const delayedPendingCount = normalizeNonNegativeCount(health.delayedPendingCount);
+
+    if (failedCount === 0 && delayedPendingCount === 0) {
+        return 'Доставка: ✅ без ошибок';
+    }
+
+    const issues: string[] = [];
+    if (failedCount > 0) {
+        issues.push(`ошибок доставки: ${String(failedCount)}`);
+    }
+    if (delayedPendingCount > 0) {
+        issues.push(`в очереди с задержкой: ${String(delayedPendingCount)}`);
+    }
+
+    return `Доставка: ⚠️ ${issues.join(', ')}`;
+}
+
+export function formatClanCardText(
+    summary: ClanSubscriptionSummary,
+    options?: ClanCardFormatOptions,
+): string {
     const title = formatClanDisplayTitleHtml(summary.clanTag, summary.clanName);
     const status = CLAN_TRACKING_STATUS_LABELS[resolveClanTrackingStatus(summary)];
     const preset = formatPresetStatusLabel(summary.categories);
 
-    return [
+    const lines = [
         '🛡 <b>Карточка клана</b>',
         `Клан: ${title}`,
         `Статус: ${status}`,
         `Пресет: ${preset}`,
-    ].join('\n');
+        ...formatClanCardFreshnessLines(
+            options?.latestSnapshotCreatedAt ?? null,
+            options?.nowEpochSeconds ?? 0,
+        ),
+    ];
+
+    if (
+        summary.categories.system &&
+        options?.deliveryHealth !== undefined &&
+        options.deliveryHealth !== null
+    ) {
+        lines.push(formatDeliveryHealthLine(options.deliveryHealth));
+    }
+
+    return lines.join('\n');
 }
 
 export function formatUnlinkListText(pageSlice: PaginatedSlice<ClanSubscriptionSummary>): string {
