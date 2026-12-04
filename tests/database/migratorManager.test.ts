@@ -4,8 +4,16 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { createApplication } from '../../src/app/application.js';
 import { DatabaseError } from '../../src/common/errors.js';
-import { Database, MigratorManager, TransactionManager } from '../../src/database/index.js';
+import { type AppConfig } from '../../src/config/configSchema.js';
+import {
+    Database,
+    EXPECTED_LATEST_MIGRATION_VERSION,
+    MigratorManager,
+    TransactionManager,
+} from '../../src/database/index.js';
+import { createLogger } from '../../src/logging/logger.js';
 
 const REAL_MIGRATIONS_PATH = path.resolve(import.meta.dirname, '../../migrations');
 
@@ -394,7 +402,9 @@ describe('MigratorManager', () => {
 
         const db = trackDb(new Database(':memory:'));
         const transactions = new TransactionManager(db);
-        const migrator = new MigratorManager(db, transactions);
+        const migrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
 
         migrator.migrate(through002);
         db.exec(`
@@ -421,7 +431,9 @@ describe('MigratorManager', () => {
 
         const db = trackDb(new Database(':memory:'));
         const transactions = new TransactionManager(db);
-        const migrator = new MigratorManager(db, transactions);
+        const migrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
 
         migrator.migrate(through002);
         db.exec(`
@@ -454,9 +466,12 @@ describe('MigratorManager', () => {
 
         const db = trackDb(new Database(':memory:'));
         const transactions = new TransactionManager(db);
+        const stagingMigrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
         const migrator = new MigratorManager(db, transactions);
 
-        migrator.migrate(through010);
+        stagingMigrator.migrate(through010);
         db.exec(`
             INSERT INTO clans (tag, name) VALUES ('#OLD', 'Pending synchronization');
             INSERT INTO telegram_chats (chat_id, message_thread_id, title) VALUES (-1001, 7, 'old topic');
@@ -466,7 +481,7 @@ describe('MigratorManager', () => {
                 VALUES ('old_report', 'historic-1', -1001, 7, 'already delivered', 'sent', 1);
         `);
 
-        migrator.migrate(through011);
+        stagingMigrator.migrate(through011);
         expect(rowCount(db, 'schema_migrations')).toBe(11);
         expect(tableExists(db, 'domain_events')).toBe(true);
         expect(tableExists(db, 'domain_event_destinations')).toBe(true);
@@ -517,9 +532,12 @@ describe('MigratorManager', () => {
 
         const db = trackDb(new Database(':memory:'));
         const transactions = new TransactionManager(db);
+        const stagingMigrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
         const migrator = new MigratorManager(db, transactions);
 
-        migrator.migrate(through012);
+        stagingMigrator.migrate(through012);
         expect(rowCount(db, 'schema_migrations')).toBe(12);
         expect(hasColumn(db, 'notifications', 'claimed_at')).toBe(false);
 
@@ -662,9 +680,12 @@ describe('MigratorManager', () => {
 
         const db = trackDb(new Database(':memory:'));
         const transactions = new TransactionManager(db);
+        const stagingMigrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
         const migrator = new MigratorManager(db, transactions);
 
-        migrator.migrate(through013);
+        stagingMigrator.migrate(through013);
         expect(rowCount(db, 'schema_migrations')).toBe(13);
         expect(hasColumn(db, 'wars', 'is_complete')).toBe(false);
         expect(hasColumn(db, 'wars', 'last_observed_at')).toBe(false);
@@ -768,9 +789,12 @@ describe('MigratorManager', () => {
 
         const db = trackDb(new Database(':memory:'));
         const transactions = new TransactionManager(db);
+        const stagingMigrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
         const migrator = new MigratorManager(db, transactions);
 
-        migrator.migrate(through014);
+        stagingMigrator.migrate(through014);
         expect(rowCount(db, 'schema_migrations')).toBe(14);
         expect(hasColumn(db, 'notifications', 'expires_at')).toBe(false);
 
@@ -859,9 +883,12 @@ describe('MigratorManager', () => {
 
         const db = trackDb(new Database(':memory:'));
         const transactions = new TransactionManager(db);
+        const stagingMigrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
         const migrator = new MigratorManager(db, transactions);
 
-        migrator.migrate(through015);
+        stagingMigrator.migrate(through015);
         expect(rowCount(db, 'schema_migrations')).toBe(15);
         expect(hasColumn(db, 'clan_subscriptions', 'audience')).toBe(true);
         expect(hasColumn(db, 'domain_event_destinations', 'audience')).toBe(true);
@@ -1058,9 +1085,12 @@ describe('MigratorManager', () => {
 
         const db = trackDb(new Database(':memory:'));
         const transactions = new TransactionManager(db);
+        const stagingMigrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
         const migrator = new MigratorManager(db, transactions);
 
-        migrator.migrate(through016);
+        stagingMigrator.migrate(through016);
         expect(rowCount(db, 'schema_migrations')).toBe(16);
 
         db.exec(`
@@ -1249,9 +1279,12 @@ describe('MigratorManager', () => {
 
         const db = trackDb(new Database(':memory:'));
         const transactions = new TransactionManager(db);
+        const stagingMigrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
         const migrator = new MigratorManager(db, transactions);
 
-        migrator.migrate(through016);
+        stagingMigrator.migrate(through016);
         db.exec(`
             INSERT INTO clans (tag, name) VALUES ('#F17', 'Fail 17 Clan');
             INSERT INTO players (tag, name, clan_tag) VALUES ('#PF17', 'Alice', '#F17');
@@ -1290,9 +1323,12 @@ describe('MigratorManager', () => {
 
         const db = trackDb(new Database(':memory:'));
         const transactions = new TransactionManager(db);
+        const stagingMigrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
         const migrator = new MigratorManager(db, transactions);
 
-        migrator.migrate(through015);
+        stagingMigrator.migrate(through015);
         db.exec(`
             INSERT INTO clans (tag, name) VALUES ('#F16', 'Fail 16 Clan');
             INSERT INTO telegram_chats (chat_id, message_thread_id, title) VALUES (-10016, 0, 'Fail 16');
@@ -1368,7 +1404,9 @@ describe('MigratorManager', () => {
 
         const db = trackDb(new Database(':memory:'));
         const transactions = new TransactionManager(db);
-        const migrator = new MigratorManager(db, transactions);
+        const migrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
 
         migrator.migrate(dir);
 
@@ -1385,7 +1423,9 @@ describe('MigratorManager', () => {
         const db = trackDb(new Database(':memory:'));
         db.exec('PRAGMA foreign_keys = OFF;');
         const transactions = new TransactionManager(db);
-        const migrator = new MigratorManager(db, transactions);
+        const migrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
 
         expect(() => {
             migrator.migrate(dir);
@@ -1411,7 +1451,9 @@ describe('MigratorManager', () => {
             PRAGMA foreign_keys = ON;
         `);
         const transactions = new TransactionManager(db);
-        const migrator = new MigratorManager(db, transactions);
+        const migrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
 
         expect(() => {
             migrator.migrate(dir);
@@ -1435,7 +1477,9 @@ describe('MigratorManager', () => {
 
         const db = trackDb(new Database(':memory:'));
         const transactions = new TransactionManager(db);
-        const migrator = new MigratorManager(db, transactions);
+        const migrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
 
         expect(() => {
             migrator.migrate(dir);
@@ -1483,7 +1527,9 @@ describe('MigratorManager', () => {
 
         const db = trackDb(new Database(':memory:'));
         const transactions = new TransactionManager(db);
-        const migrator = new MigratorManager(db, transactions);
+        const migrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
 
         migrator.migrate(through005);
         db.exec(`
@@ -1524,7 +1570,9 @@ describe('MigratorManager', () => {
         {
             const db = new Database(dbPath);
             try {
-                const migrator = new MigratorManager(db, new TransactionManager(db));
+                const migrator = new MigratorManager(db, new TransactionManager(db), {
+                    requiredMigrationVersion: null,
+                });
                 migrator.migrate(migrationsDir);
                 expect(rowCount(db, 'schema_migrations')).toBe(10);
             } finally {
@@ -1548,7 +1596,9 @@ describe('MigratorManager', () => {
         {
             const db = new Database(dbPath);
             try {
-                const migrator = new MigratorManager(db, new TransactionManager(db));
+                const migrator = new MigratorManager(db, new TransactionManager(db), {
+                    requiredMigrationVersion: null,
+                });
                 expect(() => {
                     migrator.migrate(migrationsDir);
                 }).toThrow(DatabaseError);
@@ -1574,10 +1624,228 @@ describe('MigratorManager', () => {
 
         {
             const db = trackDb(new Database(dbPath));
-            const migrator = new MigratorManager(db, new TransactionManager(db));
+            const migrator = new MigratorManager(db, new TransactionManager(db), {
+                requiredMigrationVersion: null,
+            });
             migrator.migrate(migrationsDir);
             expect(tableExists(db, 'migration_test_before_version')).toBe(true);
             expect(rowCount(db, 'schema_migrations')).toBe(11);
         }
+    });
+
+    it('rejects empty migrations directory with DatabaseError', () => {
+        const emptyDir = trackDir('clashbot-mig-empty-');
+        const db = trackDb(new Database(':memory:'));
+        const transactions = new TransactionManager(db);
+        const migrator = new MigratorManager(db, transactions);
+
+        expect(() => {
+            migrator.migrate(emptyDir);
+        }).toThrowError(DatabaseError);
+        expect(() => {
+            migrator.migrate(emptyDir);
+        }).toThrow(/no \.sql migration files/i);
+
+        // Even with requiredMigrationVersion disabled in tests, an empty directory must still fail
+        const unconstrainedMigrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: null,
+        });
+        expect(() => {
+            unconstrainedMigrator.migrate(emptyDir);
+        }).toThrowError(DatabaseError);
+        expect(rowCount(db, 'schema_migrations')).toBe(0);
+    });
+
+    it('rejects missing expected latest migration by default without applying any migrations', () => {
+        const through016 = trackDir('clashbot-mig-missing-017-');
+        copyRealMigrationsUpTo(through016, 16);
+
+        const db = trackDb(new Database(':memory:'));
+        const transactions = new TransactionManager(db);
+        const migrator = new MigratorManager(db, transactions);
+
+        let caught: unknown;
+        try {
+            migrator.migrate(through016);
+        } catch (error: unknown) {
+            caught = error;
+        }
+
+        expect(caught).toBeInstanceOf(DatabaseError);
+        const dbError = caught as DatabaseError;
+        expect(dbError.message).toContain(EXPECTED_LATEST_MIGRATION_VERSION);
+        expect(dbError.context).toMatchObject({
+            migrationsPath: through016,
+            requiredMigrationVersion: EXPECTED_LATEST_MIGRATION_VERSION,
+            availableCount: 16,
+        });
+        expect(rowCount(db, 'schema_migrations')).toBe(0);
+        expect(tableExists(db, 'clans')).toBe(false);
+    });
+
+    it('rejects synthetic migrations directory by default and respects custom requiredMigrationVersion option', () => {
+        const dir = trackDir('clashbot-mig-custom-required-');
+        fs.writeFileSync(path.join(dir, '001_first.sql'), 'CREATE TABLE first_t(id INTEGER);');
+
+        const db = trackDb(new Database(':memory:'));
+        const transactions = new TransactionManager(db);
+
+        // Production default rejects synthetic directory without applying 001_first.sql
+        expect(() => {
+            new MigratorManager(db, transactions).migrate(dir);
+        }).toThrowError(DatabaseError);
+        expect(tableExists(db, 'first_t')).toBe(false);
+        expect(rowCount(db, 'schema_migrations')).toBe(0);
+
+        // Custom requiredMigrationVersion rejects when missing
+        expect(() => {
+            new MigratorManager(db, transactions, {
+                requiredMigrationVersion: '002_second.sql',
+            }).migrate(dir);
+        }).toThrow(/002_second\.sql/);
+        expect(tableExists(db, 'first_t')).toBe(false);
+
+        // Adding the custom required migration lets it succeed
+        fs.writeFileSync(path.join(dir, '002_second.sql'), 'CREATE TABLE second_t(id INTEGER);');
+        new MigratorManager(db, transactions, {
+            requiredMigrationVersion: '002_second.sql',
+        }).migrate(dir);
+        expect(tableExists(db, 'first_t')).toBe(true);
+        expect(tableExists(db, 'second_t')).toBe(true);
+        expect(getAppliedVersions(db)).toEqual(['001_first.sql', '002_second.sql']);
+    });
+
+    it('rejects blank requiredMigrationVersion in constructor', () => {
+        const db = trackDb(new Database(':memory:'));
+        const transactions = new TransactionManager(db);
+
+        expect(
+            () => new MigratorManager(db, transactions, { requiredMigrationVersion: '' }),
+        ).toThrowError(DatabaseError);
+        expect(
+            () => new MigratorManager(db, transactions, { requiredMigrationVersion: '   ' }),
+        ).toThrowError(DatabaseError);
+    });
+
+    it('rejects unknown applied versions in schema_migrations listing all missing versions sorted and deduplicated', () => {
+        const db = trackDb(new Database(':memory:'));
+        const transactions = new TransactionManager(db);
+        const migrator = new MigratorManager(db, transactions);
+
+        migrator.migrate(REAL_MIGRATIONS_PATH);
+
+        // Simulate uncoordinated code rollback after newer migrations were already applied
+        db.exec(`
+            INSERT INTO schema_migrations (version) VALUES
+                ('019_future_beta.sql'),
+                ('018_future_alpha.sql'),
+                ('018_future_alpha.sql');
+        `);
+
+        let caught: unknown;
+        try {
+            migrator.migrate(REAL_MIGRATIONS_PATH);
+        } catch (error: unknown) {
+            caught = error;
+        }
+
+        expect(caught).toBeInstanceOf(DatabaseError);
+        const dbError = caught as DatabaseError;
+        expect(dbError.message).toContain('018_future_alpha.sql, 019_future_beta.sql');
+        expect(dbError.context).toEqual({
+            migrationsPath: REAL_MIGRATIONS_PATH,
+            unknownVersions: ['018_future_alpha.sql', '019_future_beta.sql'],
+        });
+    });
+
+    it('rejects unknown applied versions before applying any pending migrations', () => {
+        const dir = trackDir('clashbot-mig-unknown-before-apply-');
+        fs.writeFileSync(path.join(dir, '001_first.sql'), 'CREATE TABLE first_t(id INTEGER);');
+        fs.writeFileSync(path.join(dir, '002_pending.sql'), 'CREATE TABLE pending_t(id INTEGER);');
+
+        const db = trackDb(new Database(':memory:'));
+        const transactions = new TransactionManager(db);
+        db.exec(`
+            CREATE TABLE schema_migrations(
+                version TEXT NOT NULL,
+                applied_at INTEGER DEFAULT (strftime('%s', 'now'))
+            );
+            CREATE TABLE first_t(id INTEGER);
+            INSERT INTO schema_migrations (version) VALUES ('001_first.sql'), ('099_rolled_back.sql');
+        `);
+
+        const migrator = new MigratorManager(db, transactions, {
+            requiredMigrationVersion: '002_pending.sql',
+        });
+
+        expect(() => {
+            migrator.migrate(dir);
+        }).toThrow(/099_rolled_back\.sql/);
+
+        expect(tableExists(db, 'pending_t')).toBe(false);
+        expect(getAppliedVersions(db)).toEqual(['001_first.sql', '099_rolled_back.sql']);
+    });
+
+    it('detects missing older applied migration even when expected latest migration is present', () => {
+        const db = trackDb(new Database(':memory:'));
+        const transactions = new TransactionManager(db);
+        const migrator = new MigratorManager(db, transactions);
+
+        migrator.migrate(REAL_MIGRATIONS_PATH);
+
+        // Copy all real migrations except 001_initial_schema.sql
+        const incompleteDir = trackDir('clashbot-mig-missing-001-');
+        for (const filename of EXPECTED_MIGRATION_VERSIONS) {
+            if (filename === '001_initial_schema.sql') {
+                continue;
+            }
+            fs.copyFileSync(
+                path.join(REAL_MIGRATIONS_PATH, filename),
+                path.join(incompleteDir, filename),
+            );
+        }
+
+        let caught: unknown;
+        try {
+            migrator.migrate(incompleteDir);
+        } catch (error: unknown) {
+            caught = error;
+        }
+
+        expect(caught).toBeInstanceOf(DatabaseError);
+        const dbError = caught as DatabaseError;
+        expect(dbError.message).toContain('001_initial_schema.sql');
+        expect(dbError.context).toEqual({
+            migrationsPath: incompleteDir,
+            unknownVersions: ['001_initial_schema.sql'],
+        });
+    });
+
+    it('fails createApplication startup with DatabaseError before background loops start when migrations directory is empty', async () => {
+        const tempRoot = trackDir('clashbot-app-empty-mig-');
+        const emptyMigrationsDir = path.join(tempRoot, 'migrations');
+        fs.mkdirSync(emptyMigrationsDir);
+        const dbPath = path.join(tempRoot, 'clashbot.sqlite');
+
+        const config: AppConfig = {
+            useTunnel: false,
+            tunnelBaseUrl: 'https://localhost:8080/v1',
+            baseUrl: 'https://api.clashofclans.com/v1/',
+            databasePath: dbPath,
+            migrationPath: emptyMigrationsDir,
+            attackGuidesPath: path.resolve(
+                import.meta.dirname,
+                '../../resources/telegram/attack_guides.json',
+            ),
+            maxTrackedClans: 20,
+            supercellToken: 'test-token',
+            telegramToken: '123456:TEST-TOKEN',
+        };
+
+        await expect(
+            createApplication(config, {
+                logger: createLogger({ level: 'silent', pretty: false }),
+            }),
+        ).rejects.toThrowError(DatabaseError);
     });
 });

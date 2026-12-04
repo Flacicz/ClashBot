@@ -17,6 +17,7 @@ export {
     requireForeignKeysEnabled,
 } from './foreignKeysGuard.js';
 export {
+    EXPECTED_LATEST_MIGRATION_VERSION,
     LEGACY_REBUILD_MIGRATION_VERSION,
     MigratorManager,
     SQLITE_INTEGRITY_CONSTRAINTS_MIGRATION_VERSION,
