@@ -9,7 +9,7 @@ import {
 import { RetryPolicy } from '../database/retryPolicy.js';
 import { sanitizeSecretString, type Logger } from '../logging/logger.js';
 import type { TelegramDestinationLifecycle } from '../services/telegramSubscriptionLifecycle.js';
-import type { WakeableNotificationWorker } from './notificationService.js';
+import type { WakeableNotificationWorker } from './notificationContracts.js';
 import {
     classifyTelegramError,
     type TelegramErrorClassification,

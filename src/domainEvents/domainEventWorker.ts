@@ -12,7 +12,7 @@ import { describeError, type Logger } from '../logging/logger.js';
 import type {
     DomainEventMaterializer,
     WakeableNotificationWorker,
-} from '../notifications/notificationService.js';
+} from '../notifications/notificationContracts.js';
 import { DomainEventPayloadDeserializer } from './domainEventPayloadDeserializer.js';
 
 export const DEFAULT_DOMAIN_EVENT_POLL_INTERVAL_MS = 1_000;
