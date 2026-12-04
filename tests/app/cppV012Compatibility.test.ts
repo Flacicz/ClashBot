@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import BetterSqlite3 from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
@@ -184,11 +185,11 @@ describe('Drop-in compatibility with C++-generated v012 SQLite database', () => 
         });
 
         try {
-            // 1. Verify schema_migrations preserved all 12 C++ migrations and applied 013-016 cleanly
+            // 1. Verify schema_migrations preserved all 12 C++ migrations and applied 013-017 cleanly
             const appliedMigrations = app.db.connection
                 .prepare('SELECT version FROM schema_migrations ORDER BY version ASC;')
                 .all() as { version: string }[];
-            expect(appliedMigrations).toHaveLength(16);
+            expect(appliedMigrations).toHaveLength(17);
             expect(appliedMigrations[0]?.version).toBe('001_initial_schema.sql');
             expect(appliedMigrations[11]?.version).toBe('012_legacy_notification_idempotency.sql');
             expect(appliedMigrations[12]?.version).toBe('013_notification_claim_status.sql');
@@ -197,6 +198,7 @@ describe('Drop-in compatibility with C++-generated v012 SQLite database', () => 
             expect(appliedMigrations[15]?.version).toBe(
                 '016_subscription_presets_and_categories.sql',
             );
+            expect(appliedMigrations[16]?.version).toBe('017_sqlite_integrity_constraints.sql');
 
             const notificationColumns = app.db.connection.pragma(
                 'table_info(notifications)',
@@ -373,6 +375,109 @@ describe('Drop-in compatibility with C++-generated v012 SQLite database', () => 
 
             const fkViolations = app.db.connection.prepare('PRAGMA foreign_key_check;').all();
             expect(fkViolations).toEqual([]);
+        } finally {
+            await app.coordinator.shutdown();
+        }
+    });
+
+    it('upgrades a C++ v012 DB containing duplicate active memberships and orphaned wars cleanly through migration 017', async () => {
+        const dbPath = copyFixtureToTemp();
+
+        // Inject legacy anomalies that were possible prior to migration 017:
+        // 1) duplicate active clan_memberships for (#2PP, #P1)
+        // 2) an orphaned wars row referencing a clan_tag absent from clans
+        const legacyDb = new BetterSqlite3(dbPath);
+        try {
+            legacyDb.pragma('foreign_keys = ON');
+            legacyDb.exec(`
+                INSERT INTO clan_memberships (clan_tag, player_tag, joined_at, left_at)
+                    VALUES ('#2PP', '#P1', 1900000000, NULL);
+                INSERT INTO wars (
+                    war_uid, clan_tag, state, war_type, team_size, attacks_per_member,
+                    preparation_start_time, start_time, end_time, created_at
+                ) VALUES (
+                    '#ORPHAN_#ORPHAN_#OPP_1700000000', '#ORPHAN', 'warEnded', 'regular', 10, 2,
+                    1700000000, 1700086400, 1700172800, 1700172900
+                );
+            `);
+        } finally {
+            legacyDb.close();
+        }
+
+        const clock = new FakeClock(2_000_000_000_000);
+        const logger = createLogger({ level: 'silent' });
+        const telegramGateway: TelegramGateway = {
+            sendMessage(): Promise<void> {
+                return Promise.resolve();
+            },
+        };
+        const telegramBotService: TelegramPollingService = {
+            async start(signal?: AbortSignal): Promise<void> {
+                await clock.sleep(60_000, signal).catch(() => undefined);
+            },
+            stop(): Promise<void> {
+                return Promise.resolve();
+            },
+        };
+
+        const config: AppConfig = {
+            useTunnel: false,
+            tunnelBaseUrl: 'https://localhost:8080/v1',
+            baseUrl: 'https://api.clashofclans.com/v1/',
+            databasePath: dbPath,
+            migrationPath: MIGRATIONS_PATH,
+            attackGuidesPath: ATTACK_GUIDES_PATH,
+            maxTrackedClans: 20,
+            supercellToken: 'test-supercell-token',
+            telegramToken: '123456:TEST-TOKEN',
+        };
+
+        const app = await createApplication(config, {
+            logger,
+            clock,
+            cocApiClient: createNoChangeCocApiClient(),
+            telegramGateway,
+            telegramBotService,
+        });
+
+        try {
+            const p1Memberships = app.db.connection
+                .prepare<[], { joined_at: number; left_at: number | null }>(
+                    "SELECT joined_at, left_at FROM clan_memberships WHERE clan_tag = '#2PP' AND player_tag = '#P1' ORDER BY joined_at ASC, id ASC;",
+                )
+                .all();
+            expect(p1Memberships).toHaveLength(2);
+            expect(p1Memberships[0]?.left_at).toBe(1900000000);
+            expect(p1Memberships[1]).toEqual({ joined_at: 1900000000, left_at: null });
+
+            // Orphaned war clan is backfilled into clans with tracking_enabled = 0
+            const orphanClan = app.db.connection
+                .prepare<[], { tag: string; name: string; tracking_enabled: number }>(
+                    "SELECT tag, name, tracking_enabled FROM clans WHERE tag = '#ORPHAN';",
+                )
+                .get();
+            expect(orphanClan).toEqual({
+                tag: '#ORPHAN',
+                name: 'Pending synchronization',
+                tracking_enabled: 0,
+            });
+            expect(new ClansRepo(app.db).getTrackedClans()).toEqual(['#2PP']);
+
+            // New integrity constraints are enforced on upgraded DB
+            expect(() => {
+                app.db.exec(
+                    "INSERT INTO clan_memberships (clan_tag, player_tag, joined_at) VALUES ('#2PP', '#P1', 1950000000);",
+                );
+            }).toThrow();
+            expect(() => {
+                app.db.exec("DELETE FROM players WHERE tag = '#P1';");
+            }).toThrow();
+            expect(() => {
+                app.db.exec("DELETE FROM clans WHERE tag = '#ORPHAN';");
+            }).toThrow();
+
+            expect(app.db.connection.pragma('integrity_check', { simple: true })).toBe('ok');
+            expect(app.db.connection.pragma('foreign_key_check')).toEqual([]);
         } finally {
             await app.coordinator.shutdown();
         }

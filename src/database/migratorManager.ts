@@ -10,10 +10,13 @@ import { type TransactionManager } from './transactionManager.js';
 
 export const LEGACY_REBUILD_MIGRATION_VERSION = '003_clan_info_schema_v1_to_v2.sql';
 export const SUBSCRIPTION_PRESETS_MIGRATION_VERSION = '016_subscription_presets_and_categories.sql';
+export const SQLITE_INTEGRITY_CONSTRAINTS_MIGRATION_VERSION =
+    '017_sqlite_integrity_constraints.sql';
 
 const FOREIGN_KEY_REBUILD_MIGRATIONS = new Set<string>([
     LEGACY_REBUILD_MIGRATION_VERSION,
     SUBSCRIPTION_PRESETS_MIGRATION_VERSION,
+    SQLITE_INTEGRITY_CONSTRAINTS_MIGRATION_VERSION,
 ]);
 
 interface ForeignKeyViolationRow {

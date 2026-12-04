@@ -29,6 +29,11 @@ function createMigratedDb(): {
     const transactions = new TransactionManager(db);
     const migrator = new MigratorManager(db, transactions);
     migrator.migrate(REAL_MIGRATIONS_PATH);
+    db.exec(`
+        INSERT INTO clans(tag, name) VALUES
+            ('#HOME', 'Home Clan'),
+            ('#OTHER', 'Other Clan');
+    `);
     return { db, transactions, repo: new ClanwarRepo(db) };
 }
 
@@ -576,8 +581,6 @@ describe('ClanwarRepo', () => {
     it('returns previous regular wars ordered by preparation_start_time DESC and excludes CWL, other clans, and future wars', () => {
         const { db, repo } = setup();
 
-        // Insert a clan so CWL season FK can be satisfied.
-        db.exec("INSERT INTO clans(tag, name) VALUES ('#HOME', 'Home Clan');");
         const seasonRow = db.connection
             .prepare<[], { cwl_season_id: number }>(
                 "INSERT INTO cwl_seasons(clan_tag, season_id) VALUES ('#HOME', '2026-11') RETURNING cwl_season_id;",
@@ -805,6 +808,7 @@ describe('ClanwarRepo', () => {
         expect(repo.countSkippedIncompleteClanwars(current, -1)).toBe(0);
 
         // New clan with fewer than 4 complete wars and NO incomplete wars => 0 skipped
+        db.exec("INSERT INTO clans(tag, name) VALUES ('#NEWCLAN', 'New Clan');");
         const newClanPrev = saveWar('new-1', 1_000, 'warEnded', WarTypes.Regular, '#NEWCLAN');
         const newClanCurr = saveWar('new-2', 2_000, 'warEnded', WarTypes.Regular, '#NEWCLAN');
         expect(repo.getPreviousClanwars(newClanCurr, 4).map((r) => r.warId)).toEqual([
@@ -846,6 +850,11 @@ describe('ClanwarRepo', () => {
 
         expect(() => {
             repo.saveClanwarAttacks(ref, [{ ...baseAttack, orderNum: 0 }]);
+        }).toThrow(DatabaseError);
+
+        // Saving war for an unknown clan_tag violates wars.clan_tag FK -> clans(tag)
+        expect(() => {
+            repo.saveClanwar(makeWar({ warUID: 'war-unknown-clan', clanTag: '#UNKNOWN' }));
         }).toThrow(DatabaseError);
 
         const missingRef = {

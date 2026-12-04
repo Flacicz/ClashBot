@@ -19,6 +19,7 @@ export {
 export {
     LEGACY_REBUILD_MIGRATION_VERSION,
     MigratorManager,
+    SQLITE_INTEGRITY_CONSTRAINTS_MIGRATION_VERSION,
     SUBSCRIPTION_PRESETS_MIGRATION_VERSION,
     type MigratorManagerOptions,
 } from './migratorManager.js';

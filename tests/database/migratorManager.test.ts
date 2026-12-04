@@ -26,6 +26,7 @@ const EXPECTED_MIGRATION_VERSIONS = [
     '014_history_completeness.sql',
     '015_notification_expiry.sql',
     '016_subscription_presets_and_categories.sql',
+    '017_sqlite_integrity_constraints.sql',
 ];
 
 function createTempDir(prefix: string): string {
@@ -114,7 +115,7 @@ describe('MigratorManager', () => {
         }
     });
 
-    it('applies all 16 migrations to a fresh :memory: database in lexicographical order', () => {
+    it('applies all 17 migrations to a fresh :memory: database in lexicographical order', () => {
         const db = trackDb(new Database(':memory:'));
         const transactions = new TransactionManager(db);
         const migrator = new MigratorManager(db, transactions);
@@ -242,6 +243,8 @@ describe('MigratorManager', () => {
             )
             .all()
             .map((row) => row.name);
+        expect(warIndexNames).toContain('idx_wars_cwl_season_id');
+        expect(warIndexNames).toContain('idx_wars_start');
         expect(warIndexNames).toContain('idx_wars_regular_history');
 
         const raidIndexNames = db.connection
@@ -251,6 +254,84 @@ describe('MigratorManager', () => {
             .all()
             .map((row) => row.name);
         expect(raidIndexNames).toContain('idx_clan_raids_history');
+
+        // Migration 017: UNIQUE partial index on active clan_memberships
+        const membershipIndexes = db.connection.pragma('index_list(clan_memberships)') as readonly {
+            name: string;
+            unique: number;
+        }[];
+        expect(membershipIndexes).toContainEqual(
+            expect.objectContaining({ name: 'idx_memberships_active', unique: 1 }),
+        );
+        db.exec("INSERT INTO players (tag, name, clan_tag) VALUES ('#P17', 'Alice', '#M14');");
+        db.exec(`
+            INSERT INTO clan_memberships (clan_tag, player_tag, joined_at, left_at)
+                VALUES
+                    ('#M14', '#P17', 1000, 1500),
+                    ('#M14', '#P17', 1600, 1800),
+                    ('#M14', '#P17', 2000, NULL);
+        `);
+        expect(() => {
+            db.exec(`
+                INSERT INTO clan_memberships (clan_tag, player_tag, joined_at, left_at)
+                    VALUES ('#M14', '#P17', 2100, NULL);
+            `);
+        }).toThrow();
+
+        // Migration 017: wars.clan_tag FK -> clans(tag) ON DELETE NO ACTION
+        const warForeignKeys = db.connection.pragma('foreign_key_list(wars)') as readonly {
+            table: string;
+            from: string;
+            to: string;
+            on_delete: string;
+        }[];
+        expect(warForeignKeys).toContainEqual(
+            expect.objectContaining({
+                table: 'clans',
+                from: 'clan_tag',
+                to: 'tag',
+                on_delete: 'NO ACTION',
+            }),
+        );
+        expect(() => {
+            db.exec(`
+                INSERT INTO wars (war_uid, clan_tag, state, war_type, team_size, preparation_start_time)
+                    VALUES ('orphan-war', '#MISSING_CLAN', 'inWar', 'regular', 10, 1000);
+            `);
+        }).toThrow();
+
+        // Migration 017: player_raid_snapshots.player_tag FK -> players(tag) ON DELETE NO ACTION
+        const raidSnapshotForeignKeys = db.connection.pragma(
+            'foreign_key_list(player_raid_snapshots)',
+        ) as readonly {
+            table: string;
+            from: string;
+            to: string;
+            on_delete: string;
+        }[];
+        expect(raidSnapshotForeignKeys).toContainEqual(
+            expect.objectContaining({
+                table: 'players',
+                from: 'player_tag',
+                to: 'tag',
+                on_delete: 'NO ACTION',
+            }),
+        );
+        expect(raidSnapshotForeignKeys).toContainEqual(
+            expect.objectContaining({
+                table: 'clan_raids',
+                from: 'raid_id',
+                to: 'id',
+                on_delete: 'CASCADE',
+            }),
+        );
+        const raidSnapshotIndexNames = db.connection
+            .prepare<[], { name: string }>(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'player_raid_snapshots';",
+            )
+            .all()
+            .map((row) => row.name);
+        expect(raidSnapshotIndexNames).toContain('idx_player_raid_snapshots_player_tag');
 
         // Migration 013 allows 'sending' status and rejects unknown statuses
         db.exec(`
@@ -280,7 +361,7 @@ describe('MigratorManager', () => {
         expect(foreignKeysValid(db)).toBe(true);
     });
 
-    it('applies all 16 migrations to a file-backed WAL database and is idempotent on rerun', () => {
+    it('applies all 17 migrations to a file-backed WAL database and is idempotent on rerun', () => {
         const dir = trackDir('clashbot-migrate-wal-');
         const dbPath = path.join(dir, 'clashbot.sqlite');
 
@@ -416,7 +497,7 @@ describe('MigratorManager', () => {
         });
 
         migrator.migrate(REAL_MIGRATIONS_PATH);
-        expect(rowCount(db, 'schema_migrations')).toBe(16);
+        expect(rowCount(db, 'schema_migrations')).toBe(17);
 
         // Migration 012 partial unique index (recreated in 013) prevents duplicate legacy notification insert
         const insertResult = db.connection
@@ -466,9 +547,9 @@ describe('MigratorManager', () => {
             db.exec("UPDATE notifications SET status = 'sending' WHERE id = 10;");
         }).toThrow();
 
-        // Upgrade to v013
+        // Upgrade to v013+
         migrator.migrate(REAL_MIGRATIONS_PATH);
-        expect(rowCount(db, 'schema_migrations')).toBe(16);
+        expect(rowCount(db, 'schema_migrations')).toBe(17);
         expect(hasColumn(db, 'notifications', 'claimed_at')).toBe(true);
 
         const rows = db.connection
@@ -570,7 +651,7 @@ describe('MigratorManager', () => {
 
         // Idempotent rerun after upgrade
         migrator.migrate(REAL_MIGRATIONS_PATH);
-        expect(rowCount(db, 'schema_migrations')).toBe(16);
+        expect(rowCount(db, 'schema_migrations')).toBe(17);
         expect(foreignKeysValid(db)).toBe(true);
         expect(foreignKeysEnabled(db)).toBe(true);
     });
@@ -605,7 +686,7 @@ describe('MigratorManager', () => {
         `);
 
         migrator.migrate(REAL_MIGRATIONS_PATH);
-        expect(rowCount(db, 'schema_migrations')).toBe(16);
+        expect(rowCount(db, 'schema_migrations')).toBe(17);
         expect(hasColumn(db, 'wars', 'is_complete')).toBe(true);
         expect(hasColumn(db, 'wars', 'last_observed_at')).toBe(true);
         expect(hasColumn(db, 'clan_raids', 'is_complete')).toBe(true);
@@ -676,7 +757,7 @@ describe('MigratorManager', () => {
 
         // Idempotent rerun after upgrade
         migrator.migrate(REAL_MIGRATIONS_PATH);
-        expect(rowCount(db, 'schema_migrations')).toBe(16);
+        expect(rowCount(db, 'schema_migrations')).toBe(17);
         expect(foreignKeysValid(db)).toBe(true);
         expect(foreignKeysEnabled(db)).toBe(true);
     });
@@ -742,7 +823,7 @@ describe('MigratorManager', () => {
         `);
 
         migrator.migrate(REAL_MIGRATIONS_PATH);
-        expect(rowCount(db, 'schema_migrations')).toBe(16);
+        expect(rowCount(db, 'schema_migrations')).toBe(17);
         expect(hasColumn(db, 'notifications', 'expires_at')).toBe(true);
 
         const rows = db.connection
@@ -767,7 +848,7 @@ describe('MigratorManager', () => {
 
         // Idempotent rerun after upgrade
         migrator.migrate(REAL_MIGRATIONS_PATH);
-        expect(rowCount(db, 'schema_migrations')).toBe(16);
+        expect(rowCount(db, 'schema_migrations')).toBe(17);
         expect(foreignKeysValid(db)).toBe(true);
         expect(foreignKeysEnabled(db)).toBe(true);
     });
@@ -828,7 +909,7 @@ describe('MigratorManager', () => {
         `);
 
         migrator.migrate(REAL_MIGRATIONS_PATH);
-        expect(rowCount(db, 'schema_migrations')).toBe(16);
+        expect(rowCount(db, 'schema_migrations')).toBe(17);
         expect(hasColumn(db, 'clan_subscriptions', 'audience')).toBe(false);
         expect(hasColumn(db, 'domain_event_destinations', 'category')).toBe(true);
         expect(foreignKeysEnabled(db)).toBe(true);
@@ -966,9 +1047,241 @@ describe('MigratorManager', () => {
 
         // Idempotent rerun after upgrade
         migrator.migrate(REAL_MIGRATIONS_PATH);
-        expect(rowCount(db, 'schema_migrations')).toBe(16);
+        expect(rowCount(db, 'schema_migrations')).toBe(17);
         expect(foreignKeysValid(db)).toBe(true);
         expect(foreignKeysEnabled(db)).toBe(true);
+    });
+
+    it('upgrades populated v016 database through 017 deduplicating active memberships, backfilling orphaned wars, and enforcing FK policies', () => {
+        const through016 = trackDir('clashbot-mig-016-');
+        copyRealMigrationsUpTo(through016, 16);
+
+        const db = trackDb(new Database(':memory:'));
+        const transactions = new TransactionManager(db);
+        const migrator = new MigratorManager(db, transactions);
+
+        migrator.migrate(through016);
+        expect(rowCount(db, 'schema_migrations')).toBe(16);
+
+        db.exec(`
+            INSERT INTO clans (tag, name, tracking_enabled) VALUES ('#V16', 'Populated v016 Clan', 1);
+            INSERT INTO players (tag, name, clan_tag) VALUES
+                ('#P1', 'Alice', '#V16'),
+                ('#P2', 'Bob', '#V16'),
+                ('#P3', 'Carol', '#V16'),
+                ('#P4', 'Dave', '#V16');
+
+            -- Duplicate active memberships:
+            -- #P1: 1 historical closed row + 3 active rows (1000, 1500, 2000) -> keep id=4 (joined_at=2000)
+            -- #P2: 2 active rows with identical joined_at=3000 -> keep higher id=6
+            -- #P3: 2 active rows where lower id=7 has newer joined_at=4000 than id=8 (3500) -> keep id=7
+            -- #P4: 1 active row -> untouched
+            INSERT INTO clan_memberships (id, clan_tag, player_tag, joined_at, left_at) VALUES
+                (1, '#V16', '#P1', 500, 800),
+                (2, '#V16', '#P1', 1000, NULL),
+                (3, '#V16', '#P1', 1500, NULL),
+                (4, '#V16', '#P1', 2000, NULL),
+                (5, '#V16', '#P2', 3000, NULL),
+                (6, '#V16', '#P2', 3000, NULL),
+                (7, '#V16', '#P3', 4000, NULL),
+                (8, '#V16', '#P3', 3500, NULL),
+                (9, '#V16', '#P4', 5000, NULL);
+
+            INSERT INTO cwl_seasons (cwl_season_id, clan_tag, season_id) VALUES (1, '#V16', '2026-11');
+
+            -- Valid war + orphaned wars (one with war_clans name, one without)
+            INSERT INTO wars (
+                war_id, war_uid, clan_tag, state, war_type, team_size, attacks_per_member,
+                preparation_start_time, start_time, end_time, season_id, round_number,
+                created_at, is_complete, last_observed_at
+            ) VALUES
+                (10, '#V16_cwl_1', '#V16', 'warEnded', 'cwl', 15, 1, 1000, 1100, 1200, 1, 1, 1250, 1, 1260),
+                (20, '#ORPHAN_NAMED_w1', '#ORPHAN_NAMED', 'warEnded', 'regular', 10, 2, 2000, 2100, 2200, NULL, NULL, 2250, 1, 2260),
+                (30, '#ORPHAN_BARE_w1', '#ORPHAN_BARE', 'inWar', 'regular', 10, 2, 3000, 3100, 3200, NULL, NULL, 3250, 0, 3260);
+
+            INSERT INTO war_clans (war_clan_id, war_id, side, clan_tag, clan_name, clan_level, attacks_count, stars, destruction_percentage) VALUES
+                (100, 10, 'home', '#V16', 'Populated v016 Clan', 15, 15, 42, 95.5),
+                (101, 10, 'opponent', '#OPP1', 'Opp 1', 14, 14, 38, 88.0),
+                (200, 20, 'home', '#ORPHAN_NAMED', 'Legacy Orphan Clan', 12, 18, 28, 91.0);
+
+            INSERT INTO war_members (war_member_id, war_id, war_clan_id, player_tag, player_name, townhall_level, map_position) VALUES
+                (1000, 10, 100, '#P1', 'Alice', 16, 1);
+
+            INSERT INTO attacks (
+                attack_id, war_id, attacker_war_clan_id, defender_war_clan_id,
+                attacker_tag, defender_tag, attacker_position, defender_position,
+                stars, destruction_percentage, order_num, duration
+            ) VALUES
+                (2000, 10, 100, 101, '#P1', '#E1', 1, 1, 3, 100, 1, 90);
+
+            INSERT INTO clan_raids (id, clan_tag, start_time, end_time, state, total_loot, is_complete, last_observed_at)
+                VALUES (50, '#V16', 10000, 20000, 'ended', 500000, 1, 20100);
+
+            INSERT INTO player_raid_snapshots (id, raid_id, player_tag, attacks_count, bonus_attacks, total_loot, created_at)
+                VALUES (500, 50, '#P1', 6, 1, 25000, 20050);
+        `);
+
+        migrator.migrate(REAL_MIGRATIONS_PATH);
+        expect(rowCount(db, 'schema_migrations')).toBe(17);
+        expect(foreignKeysEnabled(db)).toBe(true);
+        expect(foreignKeysValid(db)).toBe(true);
+
+        // Verify clan_memberships deduplication kept newest (joined_at DESC, id DESC) and closed older duplicates
+        const memberships = db.connection
+            .prepare<
+                [],
+                { id: number; player_tag: string; joined_at: number; left_at: number | null }
+            >('SELECT id, player_tag, joined_at, left_at FROM clan_memberships ORDER BY id ASC;')
+            .all();
+        expect(memberships).toEqual([
+            { id: 1, player_tag: '#P1', joined_at: 500, left_at: 800 },
+            { id: 2, player_tag: '#P1', joined_at: 1000, left_at: 2000 },
+            { id: 3, player_tag: '#P1', joined_at: 1500, left_at: 2000 },
+            { id: 4, player_tag: '#P1', joined_at: 2000, left_at: null },
+            { id: 5, player_tag: '#P2', joined_at: 3000, left_at: 3000 },
+            { id: 6, player_tag: '#P2', joined_at: 3000, left_at: null },
+            { id: 7, player_tag: '#P3', joined_at: 4000, left_at: null },
+            { id: 8, player_tag: '#P3', joined_at: 3500, left_at: 4000 },
+            { id: 9, player_tag: '#P4', joined_at: 5000, left_at: null },
+        ]);
+
+        // Verify orphaned war clans were backfilled with tracking_enabled = 0
+        const clans = db.connection
+            .prepare<[], { tag: string; name: string; tracking_enabled: number }>(
+                'SELECT tag, name, tracking_enabled FROM clans ORDER BY tag ASC;',
+            )
+            .all();
+        expect(clans).toEqual([
+            { tag: '#ORPHAN_BARE', name: 'Pending synchronization', tracking_enabled: 0 },
+            { tag: '#ORPHAN_NAMED', name: 'Legacy Orphan Clan', tracking_enabled: 0 },
+            { tag: '#V16', name: 'Populated v016 Clan', tracking_enabled: 1 },
+        ]);
+
+        // Verify wars and child tables kept exact IDs and columns (including is_complete & last_observed_at)
+        const wars = db.connection
+            .prepare<
+                [],
+                {
+                    war_id: number;
+                    clan_tag: string;
+                    season_id: number | null;
+                    is_complete: number;
+                    last_observed_at: number | null;
+                }
+            >(
+                'SELECT war_id, clan_tag, season_id, is_complete, last_observed_at FROM wars ORDER BY war_id ASC;',
+            )
+            .all();
+        expect(wars).toEqual([
+            { war_id: 10, clan_tag: '#V16', season_id: 1, is_complete: 1, last_observed_at: 1260 },
+            {
+                war_id: 20,
+                clan_tag: '#ORPHAN_NAMED',
+                season_id: null,
+                is_complete: 1,
+                last_observed_at: 2260,
+            },
+            {
+                war_id: 30,
+                clan_tag: '#ORPHAN_BARE',
+                season_id: null,
+                is_complete: 0,
+                last_observed_at: 3260,
+            },
+        ]);
+        expect(rowCount(db, 'war_clans')).toBe(3);
+        expect(rowCount(db, 'war_members')).toBe(1);
+        expect(rowCount(db, 'attacks')).toBe(1);
+
+        // Verify player_raid_snapshots preserved data and switched player_tag FK to ON DELETE NO ACTION
+        const raidSnap = db.connection
+            .prepare<
+                [],
+                {
+                    id: number;
+                    raid_id: number;
+                    player_tag: string;
+                    attacks_count: number;
+                    bonus_attacks: number;
+                    total_loot: number;
+                    created_at: number;
+                }
+            >(
+                'SELECT id, raid_id, player_tag, attacks_count, bonus_attacks, total_loot, created_at FROM player_raid_snapshots;',
+            )
+            .get();
+        expect(raidSnap).toEqual({
+            id: 500,
+            raid_id: 50,
+            player_tag: '#P1',
+            attacks_count: 6,
+            bonus_attacks: 1,
+            total_loot: 25000,
+            created_at: 20050,
+        });
+
+        // Runtime enforcement of all three new constraints
+        expect(() => {
+            db.exec(
+                "INSERT INTO clan_memberships (clan_tag, player_tag, joined_at) VALUES ('#V16', '#P1', 9000);",
+            );
+        }).toThrow();
+        expect(() => {
+            db.exec("DELETE FROM clans WHERE tag = '#ORPHAN_BARE';");
+        }).toThrow();
+        expect(() => {
+            db.exec("DELETE FROM players WHERE tag = '#P1';");
+        }).toThrow();
+        // Deleting clan_raids still cascades to player_raid_snapshots
+        db.exec('DELETE FROM clan_raids WHERE id = 50;');
+        expect(rowCount(db, 'player_raid_snapshots')).toBe(0);
+
+        // Idempotent rerun after upgrade
+        migrator.migrate(REAL_MIGRATIONS_PATH);
+        expect(rowCount(db, 'schema_migrations')).toBe(17);
+        expect(foreignKeysValid(db)).toBe(true);
+        expect(foreignKeysEnabled(db)).toBe(true);
+    });
+
+    it('restores foreign_keys = ON and rolls back cleanly when 017 migration fails before commit', () => {
+        const through016 = trackDir('clashbot-mig-016-fail-');
+        copyRealMigrationsUpTo(through016, 16);
+
+        const db = trackDb(new Database(':memory:'));
+        const transactions = new TransactionManager(db);
+        const migrator = new MigratorManager(db, transactions);
+
+        migrator.migrate(through016);
+        db.exec(`
+            INSERT INTO clans (tag, name) VALUES ('#F17', 'Fail 17 Clan');
+            INSERT INTO players (tag, name, clan_tag) VALUES ('#PF17', 'Alice', '#F17');
+            INSERT INTO clan_memberships (clan_tag, player_tag, joined_at) VALUES
+                ('#F17', '#PF17', 1000),
+                ('#F17', '#PF17', 2000);
+            INSERT INTO wars (war_uid, clan_tag, state, war_type, team_size, preparation_start_time)
+                VALUES ('f17-w1', '#F17', 'inWar', 'regular', 10, 1000);
+            CREATE TRIGGER fail_017_version BEFORE INSERT ON schema_migrations
+            WHEN NEW.version = '017_sqlite_integrity_constraints.sql'
+            BEGIN
+                SELECT RAISE(ABORT, 'injected 017 failure');
+            END;
+        `);
+
+        expect(() => {
+            migrator.migrate(REAL_MIGRATIONS_PATH);
+        }).toThrow(DatabaseError);
+
+        expect(rowCount(db, 'schema_migrations')).toBe(16);
+        expect(tableExists(db, 'wars_new')).toBe(false);
+        expect(tableExists(db, 'player_raid_snapshots_new')).toBe(false);
+        const activeMemberships = db.connection
+            .prepare<[], { count: number }>(
+                "SELECT COUNT(*) AS count FROM clan_memberships WHERE left_at IS NULL AND player_tag = '#PF17';",
+            )
+            .get();
+        expect(activeMemberships?.count).toBe(2);
+        expect(foreignKeysEnabled(db)).toBe(true);
+        expect(foreignKeysValid(db)).toBe(true);
     });
 
     it('restores foreign_keys = ON and rolls back cleanly when 016 migration fails before commit', () => {

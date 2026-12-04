@@ -43,15 +43,15 @@ PRAGMA synchronous = NORMAL;
 ### Управление внешними ключами (`src/database/foreignKeysGuard.ts`)
 
 - По умолчанию перед транзакцией мигратор проверяет `requireForeignKeysEnabled()` (`PRAGMA foreign_keys = ON`), чтобы корректно работали `ON DELETE CASCADE` и остальные ограничения.
-- Исключения — миграции, пересобирающие таблицы, на которые ссылаются внешние ключи (`003_clan_info_schema_v1_to_v2.sql` для `clans` и `016_subscription_presets_and_categories.sql` для `domain_event_destinations` / `clan_subscriptions`). Для них `ForeignKeysGuard` отключает `PRAGMA foreign_keys = OFF` **строго до** начала транзакции; целостность итоговых связей проверяется `PRAGMA foreign_key_check` **внутри** транзакции; после `COMMIT` вызывается `restore()`, а при исключении — `restoreBestEffort()` (ошибка восстановления логируется, а наружу уходит исходная ошибка).
+- Исключения — миграции, пересобирающие таблицы, на которые ссылаются внешние ключи (`003_clan_info_schema_v1_to_v2.sql` для `clans`, `016_subscription_presets_and_categories.sql` для `domain_event_destinations` / `clan_subscriptions` и `017_sqlite_integrity_constraints.sql` для `wars` / `player_raid_snapshots`). Для них `ForeignKeysGuard` отключает `PRAGMA foreign_keys = OFF` **строго до** начала транзакции; целостность итоговых связей проверяется `PRAGMA foreign_key_check` **внутри** транзакции; после `COMMIT` вызывается `restore()`, а при исключении — `restoreBestEffort()` (ошибка восстановления логируется, а наружу уходит исходная ошибка).
 
 ### Правила эволюции схемы
 
-- Уже применённые файлы `001`–`016` изменять запрещено ([ADR-0004](adr/0004-sqlite-drop-in-compatibility.md)). Новые изменения схемы добавляются только новым `.sql`-файлом с возрастающим числовым префиксом (`017_...`).
+- Уже применённые файлы `001`–`017` изменять запрещено ([ADR-0004](adr/0004-sqlite-drop-in-compatibility.md)). Новые изменения схемы добавляются только новым `.sql`-файлом с возрастающим числовым префиксом (`018_...`).
 - SQL-файлы миграций не должны содержать собственных `BEGIN`, `COMMIT`, `ROLLBACK` или переключения `PRAGMA foreign_keys`, чтобы не нарушать транзакционный протокол `MigratorManager`.
 - Если новая миграция требует пересборки таблицы при `foreign_keys = OFF`, необходимо явно расширить политику в `MigratorManager` и добавить интеграционный тест обновления заполненной БД.
 
-### Применённые миграции (`migrations/001`–`016`)
+### Применённые миграции (`migrations/001`–`017`)
 
 | Версия | Содержание |
 | --- | --- |
@@ -71,6 +71,7 @@ PRAGMA synchronous = NORMAL;
 | `014_history_completeness.sql` | Добавлены `is_complete` (`0` \| `1`) и `last_observed_at` в `wars` и `clan_raids`, backfill по финальным состояниям (`'warEnded'` / `'ended'`) и индексы `idx_wars_regular_history`, `idx_clan_raids_history` |
 | `015_notification_expiry.sql` | Добавлена колонка `expires_at INTEGER` в `notifications`, backfill срока актуальности для активных (`pending` / `sending`) напоминаний `war_reminder` / `raid_reminder` и частичный индекс `idx_notifications_pending_expires_at` |
 | `016_subscription_presets_and_categories.sql` | Переход `clan_subscriptions` и `domain_event_destinations` с `audience` на 5 категорий уведомлений (`notify_summaries`, `notify_reminders`, `notify_roster`, `notify_discipline`, `notify_system`), `mirror_rule_enabled` (`1` для перенесённых, `0` по умолчанию для новых) и `timezone_offset_hours` (`-12..14`, дефолт `3`); слияние дублей аудиторий на одной паре `(clan_tag, chat_id, message_thread_id)` с ремапом `subscription_id` и переносом `audience` → `category` |
+| `017_sqlite_integrity_constraints.sql` | Дедупликация возможных дублей активных записей `clan_memberships` (`left_at IS NULL`, сохраняется самая свежая запись по `joined_at DESC, id DESC`) и пересоздание `idx_memberships_active` как `UNIQUE`; backfill осиротевших `wars.clan_tag` в `clans` (`tracking_enabled = 0`) и пересборка `wars` с `FOREIGN KEY (clan_tag) REFERENCES clans(tag) ON DELETE NO ACTION`; пересборка `player_raid_snapshots` с `FOREIGN KEY (player_tag) REFERENCES players(tag) ON DELETE NO ACTION` |
 
 ## Актуальная схема БД
 
@@ -85,15 +86,14 @@ clans
  ├── cwl_seasons (ON DELETE CASCADE)
  │    ├── cwl_season_members (ON DELETE CASCADE)
  │    └── wars.season_id (без ON DELETE)
+ ├── wars (ON DELETE NO ACTION; FK также на cwl_seasons)
+ │    ├── war_clans (ON DELETE CASCADE)
+ │    ├── war_members (ON DELETE CASCADE на war_id и war_clan_id)
+ │    └── attacks (ON DELETE CASCADE на war_id; FK на attacker/defender_war_clan_id)
  ├── clan_raids (ON DELETE CASCADE)
- │    └── player_raid_snapshots (ON DELETE CASCADE на raid_id и player_tag)
+ │    └── player_raid_snapshots (ON DELETE CASCADE на raid_id; player_tag ON DELETE NO ACTION)
  ├── clan_subscriptions (ON DELETE CASCADE) ── telegram_chats (ON DELETE CASCADE)
  └── sync_outages (ON DELETE CASCADE)
-
-wars (связан с clans логически через clan_tag, FK только на cwl_seasons)
- ├── war_clans (ON DELETE CASCADE)
- ├── war_members (ON DELETE CASCADE на war_id и war_clan_id)
- └── attacks (ON DELETE CASCADE на war_id; FK на attacker/defender_war_clan_id)
 
 domain_events ── domain_event_destinations (FK на domain_event_id) ── notifications (FK на domain_event_destination_id)
 schema_migrations
@@ -105,7 +105,7 @@ schema_migrations
 | --- | --- | --- | --- |
 | `clans` | PK: `tag` (`TEXT`); `CHECK (tracking_enabled IN (0, 1))` | `name`, `description`, `location_id`, `location_name`, `chat_language_id`, `chat_language`, `is_family_friendly` (`DEFAULT 0`), `created_at`, `tracking_enabled` (`DEFAULT 1`) | — |
 | `players` | PK: `tag` (`TEXT`) | `name` (`NOT NULL`), `clan_tag` (`FK → clans(tag) ON DELETE SET NULL`), `created_at` | `idx_players_clan_tag (clan_tag)` |
-| `clan_memberships` | PK: `id` (`AUTOINCREMENT`) | `clan_tag` (`FK → clans(tag) ON DELETE CASCADE`), `player_tag` (`FK → players(tag) ON DELETE NO ACTION`), `joined_at`, `left_at` (`NULL` = активное членство) | `idx_memberships_active (clan_tag, player_tag) WHERE left_at IS NULL` |
+| `clan_memberships` | PK: `id` (`AUTOINCREMENT`) | `clan_tag` (`FK → clans(tag) ON DELETE CASCADE`), `player_tag` (`FK → players(tag) ON DELETE NO ACTION`), `joined_at`, `left_at` (`NULL` = активное членство) | `UNIQUE idx_memberships_active (clan_tag, player_tag) WHERE left_at IS NULL` |
 | `clan_snapshots` | PK: `id` (`AUTOINCREMENT`) | `clan_tag` (`FK → clans(tag) ON DELETE CASCADE`), `type`, `members_count`, `clan_level`, `clan_points`, `clan_builder_points`, `clan_capital_points`, `capital_hall_level`, `capital_league_id`, `required_trophies`, `required_builder_base_trophies`, `required_town_hall_level`, `war_frequency`, `is_war_log_public`, `war_win_streak`, `war_wins`, `war_ties`, `war_losses`, `war_league_id`, `created_at` | `idx_clan_snapshots_lookup (clan_tag, created_at DESC)` |
 | `player_snapshots` | PK: `id` (`AUTOINCREMENT`) | `player_tag` (`FK → players(tag) ON DELETE NO ACTION`), `clan_tag` (`FK → clans(tag) ON DELETE SET NULL`), `role`, `th_level`, `exp_level`, `clan_rank`, `league_id`, `builder_base_league_id`, `trophies`, `builder_base_trophies`, `donations`, `donations_received`, `created_at` | `idx_player_snapshots_lookup (player_tag, created_at DESC)`, `idx_player_snapshots_clan_history (clan_tag, created_at DESC)` |
 
@@ -115,7 +115,7 @@ schema_migrations
 | --- | --- | --- | --- |
 | `cwl_seasons` | PK: `cwl_season_id` (`AUTOINCREMENT`); `UNIQUE (clan_tag, season_id)` | `clan_tag` (`FK → clans(tag) ON DELETE CASCADE`), `season_id`, `created_at` | `idx_cwl_seasons_clan_tag (clan_tag)` |
 | `cwl_season_members` (`WITHOUT ROWID`) | PK: `(cwl_season_id, player_tag)` | `cwl_season_id` (`FK → cwl_seasons(cwl_season_id) ON DELETE CASCADE`), `season_id`, `clan_tag`, `player_tag`, `player_name`, `townhall_level`, `created_at` | `idx_cwl_season_members_id (cwl_season_id)` |
-| `wars` | PK: `war_id` (`AUTOINCREMENT`); `UNIQUE (war_uid)`; `CHECK (war_type IN ('regular', 'cwl', 'friendly'))`; `CHECK (is_complete IN (0, 1))` | `war_uid` (формат `${clanTag}_${tag1}_${tag2}_${prepTime}`, где `tag1 <= tag2`), `clan_tag` (без FK на `clans`), `state`, `war_type`, `team_size`, `attacks_per_member` (`DEFAULT 2`), `preparation_start_time`, `start_time`, `end_time`, `season_id` (`FK → cwl_seasons(cwl_season_id)`), `round_number`, `created_at`, `is_complete` (`DEFAULT 0`; `1` при наблюдении в `'warEnded'`), `last_observed_at` | `idx_wars_cwl_season_id (season_id)`, `idx_wars_start (start_time)`, `idx_wars_regular_history (clan_tag, war_type, preparation_start_time DESC)` |
+| `wars` | PK: `war_id` (`AUTOINCREMENT`); `UNIQUE (war_uid)`; `CHECK (war_type IN ('regular', 'cwl', 'friendly'))`; `CHECK (is_complete IN (0, 1))` | `war_uid` (формат `${clanTag}_${tag1}_${tag2}_${prepTime}`, где `tag1 <= tag2`), `clan_tag` (`FK → clans(tag) ON DELETE NO ACTION`), `state`, `war_type`, `team_size`, `attacks_per_member` (`DEFAULT 2`), `preparation_start_time`, `start_time`, `end_time`, `season_id` (`FK → cwl_seasons(cwl_season_id)`), `round_number`, `created_at`, `is_complete` (`DEFAULT 0`; `1` при наблюдении в `'warEnded'`), `last_observed_at` | `idx_wars_cwl_season_id (season_id)`, `idx_wars_start (start_time)`, `idx_wars_regular_history (clan_tag, war_type, preparation_start_time DESC)` |
 | `war_clans` | PK: `war_clan_id` (`AUTOINCREMENT`); `CHECK (side IN ('home', 'opponent'))`; `UNIQUE (war_id, side)`; `UNIQUE (war_id, clan_tag)` | `war_id` (`FK → wars(war_id) ON DELETE CASCADE`), `side`, `clan_tag`, `clan_name`, `clan_level`, `attacks_count`, `stars`, `destruction_percentage`, `created_at` | `idx_war_clans_war_id (war_id)`, `idx_war_clans_tag (clan_tag)` |
 | `war_members` | PK: `war_member_id` (`AUTOINCREMENT`); `UNIQUE (war_id, player_tag)` | `war_id` (`FK → wars(war_id) ON DELETE CASCADE`), `war_clan_id` (`FK → war_clans(war_clan_id) ON DELETE CASCADE`), `player_tag`, `player_name`, `townhall_level`, `map_position`, `created_at` | `idx_war_members_war_id (war_id)`, `idx_war_members_war_clan_id (war_clan_id)`, `idx_members_player (player_tag)` |
 | `attacks` | PK: `attack_id` (`AUTOINCREMENT`); `CHECK (stars BETWEEN 0 AND 3)`; `CHECK (order_num > 0)`; `UNIQUE (war_id, order_num)` | `war_id` (`FK → wars(war_id) ON DELETE CASCADE`), `attacker_war_clan_id` (`FK → war_clans(war_clan_id)`), `defender_war_clan_id` (`FK → war_clans(war_clan_id)`), `attacker_tag`, `defender_tag`, `attacker_position`, `defender_position`, `stars`, `destruction_percentage`, `order_num`, `duration`, `created_at` | `idx_attacks_war (war_id)`, `idx_attacks_attacker (attacker_tag)`, `idx_attacks_defender (defender_tag)` |
@@ -125,7 +125,7 @@ schema_migrations
 | Таблица | PK и ограничения | Поля и FK-политика | Индексы |
 | --- | --- | --- | --- |
 | `clan_raids` | PK: `id` (`AUTOINCREMENT`); `UNIQUE (clan_tag, start_time)`; `CHECK (is_complete IN (0, 1))` | `clan_tag` (`FK → clans(tag) ON DELETE CASCADE`), `start_time`, `end_time`, `state`, `total_loot`, `raids_completed`, `total_attacks`, `enemy_districts_destroyed`, `offensive_reward`, `defensive_reward`, `created_at`, `is_complete` (`DEFAULT 0`; `1` при наблюдении в `'ended'`), `last_observed_at` | `idx_clan_raids_clan_tag (clan_tag)`, `idx_clan_raids_history (clan_tag, start_time DESC)` |
-| `player_raid_snapshots` | PK: `id` (`AUTOINCREMENT`); `UNIQUE (raid_id, player_tag)` | `raid_id` (`FK → clan_raids(id) ON DELETE CASCADE`), `player_tag` (`FK → players(tag) ON DELETE CASCADE`), `attacks_count`, `bonus_attacks`, `total_loot`, `created_at` | `idx_player_raid_snapshots_player_tag (player_tag)` |
+| `player_raid_snapshots` | PK: `id` (`AUTOINCREMENT`); `UNIQUE (raid_id, player_tag)` | `raid_id` (`FK → clan_raids(id) ON DELETE CASCADE`), `player_tag` (`FK → players(tag) ON DELETE NO ACTION`), `attacks_count`, `bonus_attacks`, `total_loot`, `created_at` | `idx_player_raid_snapshots_player_tag (player_tag)` |
 
 ### Telegram-подписки, события, outbox и служебные таблицы
 
@@ -163,7 +163,8 @@ schema_migrations
   - для durable-событий действует `UNIQUE (domain_event_destination_id, event_type, event_id, part_index)` в `notifications` — повторная материализация не создаёт дубль;
   - для исторического пути (`domain_event_destination_id IS NULL`) действует частичный уникальный индекс `idx_notifications_legacy_event_destination` по `(event_type, event_id, chat_id, message_thread_id, part_index)`, так как `NULL` не конфликтуют в обычном `UNIQUE`-ограничении SQLite.
 - **Один активный сбой на сервис и клан**: `idx_sync_outages_open` не допускает двух незакрытых строк в `sync_outages` для одной пары `(clan_tag, service_name)`.
-- **Сохранение истории игрока**: `players.clan_tag` и `player_snapshots.clan_tag` используют `ON DELETE SET NULL`, а `clan_memberships.player_tag` и `player_snapshots.player_tag` — `ON DELETE NO ACTION`, поэтому выход игрока из клана не разрушает исторические снимки и отчёты.
+- **Одно активное членство на пару клан–игрок**: частичный уникальный индекс `idx_memberships_active` (`WHERE left_at IS NULL`) гарантирует отсутствие дублей незакрытых периодов в `clan_memberships` при сохранении неограниченной истории прошлых входов/выходов (`left_at IS NOT NULL`).
+- **Сохранение истории игрока и войн**: `players.clan_tag` и `player_snapshots.clan_tag` используют `ON DELETE SET NULL`, `wars.clan_tag` — `ON DELETE NO ACTION`, а `clan_memberships.player_tag`, `player_snapshots.player_tag` и `player_raid_snapshots.player_tag` — `ON DELETE NO ACTION`, поэтому выход игрока из клана и операции обслуживания не разрушают исторические снимки, войны и отчёты.
 
 Детали форматов `event_type`, `event_id`, `event_payload` и матрицы доставки по категориям см. в [`docs/reports.md`](reports.md); правила привязки чатов и `/unlink` — в [`docs/telegram.md`](telegram.md).
 
@@ -172,6 +173,6 @@ schema_migrations
 1. **Остановите приложение** перед любым ручным изменением файла БД (особенно таблицы `notifications` или `domain_event_destinations`), чтобы фоновые воркеры не обработали изменяемые строки.
 2. **Сделайте резервную копию** основного файла БД и сопутствующих `-wal` / `-shm` файлов (или используйте штатный онлайн-бэкап через `.backup`, см. [`docs/deployment.md`](deployment.md)).
 3. **Не удаляйте строки из `schema_migrations`** в рабочей базе и не редактируйте применённые файлы в `migrations/`.
-4. **Не меняйте `clan_tag` вручную** без учёта `ON DELETE CASCADE` / `SET NULL` и логической ссылки `wars.clan_tag`.
+4. **Не меняйте `clan_tag` вручную** без учёта `ON DELETE CASCADE` / `SET NULL` и внешней ссылки `wars.clan_tag` (`ON DELETE NO ACTION`).
 5. **Подписки заводите через `/link`**, так как команда атомарно создаёт минимальную запись в `clans`, `telegram_chats` и `clan_subscriptions` с корректными `message_thread_id`, пресетом категорий и настройками по умолчанию.
 6. **Диагностика очереди**: проверяйте `status`, `attempts`, `next_attempt_at` и `last_error` в `domain_event_destinations` и `notifications`, а также незакрытые строки `sync_outages` (`WHERE recovered_at IS NULL`).

@@ -278,7 +278,8 @@ describe('ClanwarsLeagueRepo', () => {
             roundNumber: 0,
         });
 
-        // Deleting clan cascades to cwl_seasons and cwl_season_members
+        // Deleting clan is blocked while wars reference it (ON DELETE NO ACTION),
+        // and cascades to cwl_seasons and cwl_season_members once wars are removed
         cwlRepo.saveCWLMembers(seasonId, [
             {
                 playerTag: '#P1',
@@ -289,6 +290,11 @@ describe('ClanwarsLeagueRepo', () => {
             },
         ]);
         expect(rowCount(db, 'cwl_season_members')).toBe(1);
+        expect(() => {
+            db.exec("DELETE FROM clans WHERE tag = '#HOME';");
+        }).toThrow(DatabaseError);
+
+        db.exec("DELETE FROM wars WHERE clan_tag = '#HOME';");
         db.exec("DELETE FROM clans WHERE tag = '#HOME';");
         expect(rowCount(db, 'cwl_seasons')).toBe(0);
         expect(rowCount(db, 'cwl_season_members')).toBe(0);
