@@ -76,7 +76,17 @@ export async function main(argv: readonly string[], deps: MainDependencies = {})
         logger.info({ reason: coordinator.reason }, '[Main] Stopping the service');
 
         const result = await coordinator.shutdown();
-        if (!result.completedWithinBudget || coordinator.crashed) {
+        if (
+            !result.completedWithinBudget ||
+            coordinator.crashed ||
+            result.failedComponents.length > 0
+        ) {
+            if (result.failedComponents.length > 0 && result.completedWithinBudget) {
+                logger.error(
+                    { failedComponents: result.failedComponents },
+                    '[Main] Shutdown completed with failed components',
+                );
+            }
             return EXIT_FAILURE;
         }
         logger.info('[Main] Shutdown completed successfully');

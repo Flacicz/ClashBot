@@ -7,7 +7,7 @@ import { RetryPolicy } from '../database/retryPolicy.js';
 import type { TransactionManager } from '../database/transactionManager.js';
 import type { DomainEventRecorder } from '../domainEvents/domainEventRecorder.js';
 import { APPLICATION_EVENT_TYPES, type ApplicationEvent } from '../events/applicationEvents.js';
-import { sanitizeSecretString, type Logger } from '../logging/logger.js';
+import { describeError, sanitizeSecretString, type Logger } from '../logging/logger.js';
 import { createSyncError, type SyncResult } from './syncResult.js';
 import type { SyncService } from './syncService.js';
 
@@ -19,7 +19,12 @@ export const DEFAULT_RETENTION_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const SECONDS_PER_DAY = 24 * 60 * 60;
 
 export type TrackedClansReader = Pick<ClansRepo, 'getTrackedClans'> &
-    Partial<Pick<ClansRepo, 'deleteExpiredClanSnapshots' | 'deleteExpiredPlayerSnapshots'>>;
+    Partial<
+        Pick<
+            ClansRepo,
+            'isClanTracked' | 'deleteExpiredClanSnapshots' | 'deleteExpiredPlayerSnapshots'
+        >
+    >;
 
 export interface RetentionCleanupResult {
     readonly cutoffTimestamp: number;
@@ -329,37 +334,9 @@ export class ClanManager implements WakeableClanManager {
                 '[Manager] Synchronizing service for clan',
             );
 
+            let result: SyncResult;
             try {
-                const result = await this.syncWithRetry(service, clanTag, signal);
-
-                if (!result.successFlag) {
-                    if (signal?.aborted) {
-                        this.logger?.info(
-                            { service: serviceName, clanTag },
-                            '[Manager] Synchronization interrupted during shutdown',
-                        );
-                        return true;
-                    }
-
-                    const sanitizedErrorMsg = sanitizeSecretString(result.errorMsg);
-                    this.logger?.error(
-                        {
-                            service: serviceName,
-                            clanTag,
-                            maxAttempts: this.retryPolicy.maxAttempts,
-                            errorMsg: sanitizedErrorMsg,
-                        },
-                        '[ClanManager] Service completely failed after max attempts',
-                    );
-                    this.handleSyncFailure(
-                        sanitizedErrorMsg === result.errorMsg
-                            ? result
-                            : { ...result, errorMsg: sanitizedErrorMsg },
-                    );
-                    continue;
-                }
-
-                this.handleSyncRecovery(result);
+                result = await this.syncWithRetry(service, clanTag, signal);
             } catch (error: unknown) {
                 if (isAbortError(error) || signal?.aborted) {
                     this.logger?.info(
@@ -372,6 +349,50 @@ export class ClanManager implements WakeableClanManager {
                 this.logger?.error(
                     { err: error, service: serviceName, clanTag },
                     '[Manager] Unhandled exception while synchronizing service for clan',
+                );
+                continue;
+            }
+
+            if (!result.successFlag) {
+                if (signal?.aborted) {
+                    this.logger?.info(
+                        { service: serviceName, clanTag },
+                        '[Manager] Synchronization interrupted during shutdown',
+                    );
+                    return true;
+                }
+
+                const sanitizedErrorMsg = sanitizeSecretString(result.errorMsg);
+                this.logger?.error(
+                    {
+                        service: serviceName,
+                        clanTag,
+                        maxAttempts: this.retryPolicy.maxAttempts,
+                        errorMsg: sanitizedErrorMsg,
+                    },
+                    '[ClanManager] Service completely failed after max attempts',
+                );
+                try {
+                    this.handleSyncFailure(
+                        sanitizedErrorMsg === result.errorMsg
+                            ? result
+                            : { ...result, errorMsg: sanitizedErrorMsg },
+                    );
+                } catch (error: unknown) {
+                    this.logger?.error(
+                        { err: error, service: serviceName, clanTag },
+                        '[ClanManager] Failed to record sync failure outage',
+                    );
+                }
+                continue;
+            }
+
+            try {
+                this.handleSyncRecovery(result);
+            } catch (error: unknown) {
+                this.logger?.error(
+                    { err: error, service: serviceName, clanTag },
+                    '[ClanManager] Failed to record sync outage recovery',
                 );
             }
         }
@@ -471,7 +492,30 @@ export class ClanManager implements WakeableClanManager {
                 throw new AbortError('Clan synchronization cancelled during shutdown');
             }
 
-            result = await service.updateData(clanTag, signal);
+            try {
+                result = await service.updateData(clanTag, signal);
+            } catch (error: unknown) {
+                if (isAbortError(error) || signal?.aborted) {
+                    throw isAbortError(error)
+                        ? error
+                        : new AbortError('Clan synchronization cancelled during shutdown', {
+                              cause: error,
+                          });
+                }
+
+                const sanitizedErrorMsg = describeError(error);
+                this.logger?.warn(
+                    {
+                        err: error,
+                        service: serviceName,
+                        clanTag,
+                        attempt,
+                        maxAttempts: this.retryPolicy.maxAttempts,
+                    },
+                    '[Manager] Unexpected exception from sync service, treating as sync error',
+                );
+                result = createSyncError(serviceName, clanTag, sanitizedErrorMsg);
+            }
 
             if (result.successFlag) {
                 return result;
@@ -499,8 +543,16 @@ export class ClanManager implements WakeableClanManager {
         return result;
     }
 
+    private isClanStillTracked(clanTag: string): boolean {
+        return this.clansRepo.isClanTracked?.(clanTag) ?? true;
+    }
+
     private handleSyncFailure(syncResult: SyncResult): void {
-        this.transactionManager.retryInTransaction(() => {
+        const recorded = this.transactionManager.retryInTransaction(() => {
+            if (!this.isClanStillTracked(syncResult.clanTag)) {
+                return false;
+            }
+
             const outage = this.syncOutageRepo.recordFailure(
                 syncResult.clanTag,
                 syncResult.serviceName,
@@ -518,7 +570,18 @@ export class ClanManager implements WakeableClanManager {
             ];
 
             this.domainEventRecorder.recordAll(events);
+            return true;
         });
+
+        if (!recorded) {
+            this.logger?.info(
+                {
+                    service: syncResult.serviceName,
+                    clanTag: syncResult.clanTag,
+                },
+                '[ClanManager] Skipping sync outage recording because clan tracking is disabled',
+            );
+        }
     }
 
     private handleSyncRecovery(syncResult: SyncResult): void {

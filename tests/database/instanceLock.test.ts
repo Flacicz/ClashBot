@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import BetterSqlite3 from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { DatabaseError, InstanceLockError } from '../../src/common/errors.js';
 import {
@@ -134,6 +134,7 @@ describe('acquireDatabaseInstanceLock', () => {
     }
 
     afterEach(async () => {
+        vi.restoreAllMocks();
         for (const child of children.splice(0)) {
             if (child.exitCode === null && child.signalCode === null) {
                 child.kill('SIGKILL');
@@ -307,5 +308,65 @@ describe('acquireDatabaseInstanceLock', () => {
         }
         expect(caught).toBeInstanceOf(DatabaseError);
         expect(caught).not.toBeInstanceOf(InstanceLockError);
+    });
+
+    it('keeps lock marked active in registry when close() fails with open handle, and releases cleanly on retry', () => {
+        const dbPath = createTempDbPath();
+        const lock = trackLock(acquireDatabaseInstanceLock(dbPath));
+        expect(lock.isLocked).toBe(true);
+
+        const closeSpy = vi.spyOn(BetterSqlite3.prototype, 'close').mockImplementationOnce(() => {
+            throw new Error('simulated close failure while handle stays open');
+        });
+
+        // First release fails while underlying handle is still open
+        expect(() => {
+            lock.release();
+        }).toThrow(DatabaseError);
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+        expect(lock.isLocked).toBe(true);
+
+        // Same-process re-acquire MUST still be rejected while handle remains open
+        expect(() => acquireDatabaseInstanceLock(dbPath)).toThrow(InstanceLockError);
+
+        // Repeated release retries closing and succeeds
+        expect(() => {
+            lock.release();
+        }).not.toThrow();
+        expect(closeSpy).toHaveBeenCalledTimes(2);
+        expect(lock.isLocked).toBe(false);
+
+        // Third release is idempotent and does not call close() again
+        expect(() => {
+            lock.release();
+        }).not.toThrow();
+        expect(closeSpy).toHaveBeenCalledTimes(2);
+
+        // Now a fresh acquisition succeeds
+        const reacquired = trackLock(acquireDatabaseInstanceLock(dbPath));
+        expect(reacquired.isLocked).toBe(true);
+    });
+
+    it('marks lock released and clears registry when ROLLBACK throws but finally close() succeeds', () => {
+        const dbPath = createTempDbPath();
+        const lock = trackLock(acquireDatabaseInstanceLock(dbPath));
+        expect(lock.isLocked).toBe(true);
+
+        const execSpy = vi.spyOn(BetterSqlite3.prototype, 'exec').mockImplementationOnce(() => {
+            throw new Error('simulated rollback error');
+        });
+
+        expect(() => {
+            lock.release();
+        }).toThrow(DatabaseError);
+        expect(execSpy).toHaveBeenCalledWith('ROLLBACK');
+        expect(lock.isLocked).toBe(false);
+
+        // Subsequent release is a no-op and re-acquire works because fd was actually closed
+        expect(() => {
+            lock.release();
+        }).not.toThrow();
+        const reacquired = trackLock(acquireDatabaseInstanceLock(dbPath));
+        expect(reacquired.isLocked).toBe(true);
     });
 });

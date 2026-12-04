@@ -355,7 +355,96 @@ describe('TelegramGateway', () => {
         const abortedInner = new Error('The operation was aborted');
         abortedInner.name = 'AbortError';
         const abortedHttpError = new HttpError('Request aborted', abortedInner);
-        expect(classifyTelegramError(abortedHttpError).kind).toBe('aborted');
+        // Without an aborted signal, transport AbortError is classified as transient (retryable)
+        expect(classifyTelegramError(abortedHttpError)).toEqual({
+            kind: 'transient',
+            retryable: true,
+            message: 'Request aborted',
+        });
+
+        const nonAbortedController = new AbortController();
+        expect(classifyTelegramError(abortedHttpError, nonAbortedController.signal)).toEqual({
+            kind: 'transient',
+            retryable: true,
+            message: 'Request aborted',
+        });
+        expect(
+            classifyTelegramError(
+                new AbortError('Foreign transport abort'),
+                nonAbortedController.signal,
+            ),
+        ).toEqual({
+            kind: 'transient',
+            retryable: true,
+            message: 'Foreign transport abort',
+        });
+        expect(
+            classifyTelegramError(
+                new DOMException('The operation was aborted', 'AbortError'),
+                nonAbortedController.signal,
+            ),
+        ).toEqual({
+            kind: 'transient',
+            retryable: true,
+            message: 'The operation was aborted',
+        });
+
+        // Once the caller's signal IS aborted, classification becomes 'aborted'
+        nonAbortedController.abort();
+        expect(classifyTelegramError(abortedHttpError, nonAbortedController.signal)).toEqual({
+            kind: 'aborted',
+            retryable: false,
+            message: 'Request aborted',
+        });
+    });
+
+    it('classifies transport AbortError as retryable transient when caller AbortSignal is not aborted, and succeeds on retry', async () => {
+        let attempts = 0;
+        const customFetch = (): Promise<Response> => {
+            attempts += 1;
+            if (attempts === 1) {
+                return Promise.reject(new DOMException('Transport timed out', 'AbortError'));
+            }
+            return Promise.resolve(
+                new Response(
+                    JSON.stringify({
+                        ok: true,
+                        result: {
+                            message_id: 42,
+                            date: 1_700_000_000,
+                            chat: { id: -1001, type: 'supergroup' },
+                            text: 'Delivered on retry',
+                        },
+                    }),
+                    { status: 200, headers: { 'content-type': 'application/json' } },
+                ),
+            );
+        };
+
+        const gateway = new TelegramGateway('test-token', {
+            fetch: customFetch as never,
+        });
+        const callerController = new AbortController();
+
+        // First attempt: transport throws AbortError while caller signal is still active -> transient TelegramDeliveryError
+        let caught: unknown;
+        try {
+            await gateway.sendMessage(-1001, 'Retry test', 0, callerController.signal);
+        } catch (error: unknown) {
+            caught = error;
+        }
+
+        expect(isAbortError(caught)).toBe(false);
+        expect(isTelegramDeliveryError(caught)).toBe(true);
+        const deliveryError = caught as TelegramDeliveryError;
+        expect(deliveryError.kind).toBe('transient');
+        expect(deliveryError.retryable).toBe(true);
+
+        // Second attempt with the same active signal succeeds
+        await expect(
+            gateway.sendMessage(-1001, 'Delivered on retry', 0, callerController.signal),
+        ).resolves.toBeUndefined();
+        expect(attempts).toBe(2);
     });
 
     it('classifies HTTP 400 parameters.migrate_to_chat_id as chat_migrated via loopback server and GrammyError', async () => {

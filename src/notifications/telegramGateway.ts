@@ -5,7 +5,6 @@ import {
     ConfigError,
     ExternalApiError,
     type ExternalApiErrorOptions,
-    isAbortError,
 } from '../common/errors.js';
 import { GENERAL_CHAT_THREAD_ID } from '../database/repos/subscriptionRepo.js';
 import type { TelegramDestinationUnavailableScope } from '../services/telegramSubscriptionLifecycle.js';
@@ -233,26 +232,13 @@ function extractStatusCodeFromObject(value: unknown): number | undefined {
     return undefined;
 }
 
-function isNestedAbortError(error: unknown): boolean {
-    if (isAbortError(error)) {
-        return true;
-    }
-    if (error instanceof HttpError && isNestedAbortError(error.error)) {
-        return true;
-    }
-    if (error instanceof Error && error.cause !== undefined && isNestedAbortError(error.cause)) {
-        return true;
-    }
-    return false;
-}
-
 export function classifyTelegramError(
     error: unknown,
     signal?: AbortSignal,
 ): TelegramErrorClassification {
     const message = error instanceof Error ? error.message : String(error);
 
-    if (signal?.aborted || isNestedAbortError(error)) {
+    if (signal?.aborted === true) {
         return {
             kind: 'aborted',
             retryable: false,
