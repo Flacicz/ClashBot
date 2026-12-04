@@ -248,6 +248,15 @@ const warStateEnvelopeSchema = z.object({
     state: z.string().default('notInWar'),
 });
 
+const cwlWarParticipantsEnvelopeSchema = z.object({
+    clan: z.object({
+        tag: requiredTagSchema,
+    }),
+    opponent: z.object({
+        tag: requiredTagSchema,
+    }),
+});
+
 export const activeWarResponseSchema = z
     .object({
         state: z.string().default('notInWar'),
@@ -425,6 +434,21 @@ export function parseCwlWarResponse(
     const envelope = parseWithSchema(warStateEnvelopeSchema, raw, endpoint, 'CWL war response');
     if (envelope.state === 'notInWar') {
         return null;
+    }
+
+    const participantsEnvelope = cwlWarParticipantsEnvelopeSchema.safeParse(raw);
+    if (participantsEnvelope.success) {
+        const envelopeClanIsTarget = tagsMatchIgnoreCase(
+            participantsEnvelope.data.clan.tag,
+            targetClanTag,
+        );
+        const envelopeOpponentIsTarget = tagsMatchIgnoreCase(
+            participantsEnvelope.data.opponent.tag,
+            targetClanTag,
+        );
+        if (!envelopeClanIsTarget && !envelopeOpponentIsTarget) {
+            return null;
+        }
     }
 
     const parsed = parseWithSchema(activeWarResponseSchema, raw, endpoint, 'CWL war response');

@@ -46,6 +46,10 @@ function isSamePlayerSnapshot(
     );
 }
 
+export interface InsertMinimalPlayerOptions {
+    readonly preserveExistingName?: boolean;
+}
+
 export class ClansRepo extends BaseRepository {
     constructor(connectionOrDb: Database | SqliteConnection) {
         super(connectionOrDb, 'ClansRepo');
@@ -251,15 +255,24 @@ export class ClansRepo extends BaseRepository {
         );
     }
 
-    insertMinimal(tag: string, name?: string): void {
+    insertMinimal(tag: string, name?: string, options: InsertMinimalPlayerOptions = {}): void {
         const normalizedName = name?.trim();
         if (normalizedName !== undefined && normalizedName.length > 0) {
-            const sql = `
-                INSERT INTO players(tag, name)
-                VALUES (?, ?)
-                ON CONFLICT(tag) DO UPDATE SET
-                    name = excluded.name;
-            `;
+            const sql =
+                options.preserveExistingName === true
+                    ? `
+                        INSERT INTO players(tag, name)
+                        VALUES (?, ?)
+                        ON CONFLICT(tag) DO UPDATE SET
+                            name = excluded.name
+                        WHERE TRIM(players.name) = '' OR TRIM(players.name) = 'Unknown Player';
+                    `
+                    : `
+                        INSERT INTO players(tag, name)
+                        VALUES (?, ?)
+                        ON CONFLICT(tag) DO UPDATE SET
+                            name = excluded.name;
+                    `;
 
             this.execute(sql, 'save minimal info', `player_tag = ${tag}`, tag, normalizedName);
             return;

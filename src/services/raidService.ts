@@ -172,7 +172,9 @@ export class RaidService implements SyncService {
 
     private ensurePlayersExist(players: readonly PlayerRaidSnapshot[]): void {
         for (const player of players) {
-            this.clansRepo.insertMinimal(player.playerTag, player.playerName);
+            this.clansRepo.insertMinimal(player.playerTag, player.playerName, {
+                preserveExistingName: true,
+            });
         }
     }
 
@@ -239,6 +241,13 @@ export class RaidService implements SyncService {
                 const events: ApplicationEvent[] = [];
                 const skippedEvents: ApplicationEvent[] = [];
 
+                // Ensure raid participants exist newest-first without overwriting known player names
+                // (ClanInfoService is authoritative for existing players; raids only insert new guests
+                // or replace empty / 'Unknown Player' placeholders using the newest available raid name).
+                for (const season of uniqueSeasons) {
+                    this.ensurePlayersExist(season.playerRaidSnapshots);
+                }
+
                 // Save historical seasons (index > 0) oldest-first quietly without emitting reports.
                 for (let index = uniqueSeasons.length - 1; index >= 1; index -= 1) {
                     const historicalSeason = uniqueSeasons[index];
@@ -246,7 +255,6 @@ export class RaidService implements SyncService {
                         continue;
                     }
 
-                    this.ensurePlayersExist(historicalSeason.playerRaidSnapshots);
                     const historicalRef = this.raidRepo.saveCompleteRaidData(
                         historicalSeason.clanRaid,
                         historicalSeason.playerRaidSnapshots,
@@ -263,7 +271,6 @@ export class RaidService implements SyncService {
                 }
 
                 // Save latest season (index = 0) and apply normal/quiet event rules.
-                this.ensurePlayersExist(latestSeason.playerRaidSnapshots);
                 const latestReference = this.raidRepo.saveCompleteRaidData(
                     latestSeason.clanRaid,
                     latestSeason.playerRaidSnapshots,

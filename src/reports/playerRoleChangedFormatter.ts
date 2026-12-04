@@ -1,28 +1,30 @@
-import { ValidationError } from '../common/errors.js';
 import { escapeHtml } from '../common/formatUtils.js';
 import type { PlayerRoleChangedEvent } from '../events/applicationEvents.js';
 import type { ClanNameReader } from './playerJoinedFormatter.js';
 
 interface RoleInfo {
-    readonly rank: number;
+    readonly rank: number | null;
     readonly displayName: string;
 }
 
-const PLAYER_ROLES: Readonly<Record<string, RoleInfo>> = {
-    member: { rank: 1, displayName: 'Участник' },
-    admin: { rank: 2, displayName: 'Старейшина' },
-    coLeader: { rank: 3, displayName: 'Соруководитель' },
-    leader: { rank: 4, displayName: 'Глава' },
-};
+const KNOWN_PLAYER_ROLES = new Map<string, { readonly rank: number; readonly displayName: string }>(
+    [
+        ['member', { rank: 1, displayName: 'Участник' }],
+        ['admin', { rank: 2, displayName: 'Старейшина' }],
+        ['coLeader', { rank: 3, displayName: 'Соруководитель' }],
+        ['leader', { rank: 4, displayName: 'Глава' }],
+    ],
+);
 
 function resolveRole(role: string): RoleInfo {
-    const info = PLAYER_ROLES[role];
-    if (info === undefined) {
-        throw new ValidationError(`PlayerRoleChangedFormatter: unknown role '${role}'`, {
-            context: { role },
-        });
+    const info = KNOWN_PLAYER_ROLES.get(role);
+    if (info !== undefined) {
+        return info;
     }
-    return info;
+    return {
+        rank: null,
+        displayName: escapeHtml(role),
+    };
 }
 
 export class PlayerRoleChangedFormatter {
@@ -58,6 +60,15 @@ export class PlayerRoleChangedFormatter {
         const roleChange =
             `👤 <b>${escapeHtml(playerName)}</b> (<code>${escapeHtml(playerTag)}</code>)\n` +
             `Роль: <b>${oldRoleInfo.displayName}</b> → <b>${newRoleInfo.displayName}</b>`;
+
+        if (oldRoleInfo.rank === null || newRoleInfo.rank === null) {
+            return (
+                '🔄 <b>Изменение роли игрока</b>\n\n' +
+                `Клан: ${escapeHtml(clanName)} (<code>${escapeHtml(clanTag)}</code>)\n` +
+                `${roleChange}\n` +
+                'Роль игрока изменилась.'
+            );
+        }
 
         if (newRoleInfo.rank > oldRoleInfo.rank) {
             return (

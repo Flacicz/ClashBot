@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { ValidationError, formatRemainingTimePhrase } from '../../src/common/index.js';
+import { formatRemainingTimePhrase } from '../../src/common/index.js';
 import {
     APPLICATION_EVENT_TYPES,
     RAID_REMINDER_KINDS,
@@ -220,28 +220,76 @@ describe('PlayerRoleChangedFormatter (golden parity)', () => {
         expect(formatter.format(event)).toBe(direct);
     });
 
-    it('throws ValidationError on unknown player role', () => {
-        expect(() =>
-            PlayerRoleChangedFormatter.buildReport(
-                'aurus',
-                '#2J8PJ9VLG',
-                'Flacicz',
-                '#9CJRC2LLC',
-                'unknown',
-                'admin',
-            ),
-        ).toThrow(ValidationError);
+    it('renders HTML-escaped raw API values with neutral wording for unknown player roles without throwing', () => {
+        const unknownOld = PlayerRoleChangedFormatter.buildReport(
+            'aurus',
+            '#2J8PJ9VLG',
+            'Flacicz',
+            '#9CJRC2LLC',
+            'notMember',
+            'admin',
+        );
+        expect(unknownOld).toBe(
+            '🔄 <b>Изменение роли игрока</b>\n\n' +
+                'Клан: aurus (<code>#2J8PJ9VLG</code>)\n' +
+                '👤 <b>Flacicz</b> (<code>#9CJRC2LLC</code>)\n' +
+                'Роль: <b>notMember</b> → <b>Старейшина</b>\n' +
+                'Роль игрока изменилась.',
+        );
 
-        expect(() =>
-            PlayerRoleChangedFormatter.buildReport(
-                'aurus',
-                '#2J8PJ9VLG',
-                'Flacicz',
-                '#9CJRC2LLC',
-                'member',
-                'elder',
-            ),
-        ).toThrow(ValidationError);
+        const unknownNewHtmlEscaped = PlayerRoleChangedFormatter.buildReport(
+            'aurus',
+            '#2J8PJ9VLG',
+            'Flacicz',
+            '#9CJRC2LLC',
+            'member',
+            '<elder & "mod">',
+        );
+        expect(unknownNewHtmlEscaped).toBe(
+            '🔄 <b>Изменение роли игрока</b>\n\n' +
+                'Клан: aurus (<code>#2J8PJ9VLG</code>)\n' +
+                '👤 <b>Flacicz</b> (<code>#9CJRC2LLC</code>)\n' +
+                'Роль: <b>Участник</b> → <b>&lt;elder &amp; "mod"&gt;</b>\n' +
+                'Роль игрока изменилась.',
+        );
+
+        // Edge: prototype property names and empty strings are treated as unknown raw values
+        const prototypeKeys = PlayerRoleChangedFormatter.buildReport(
+            'aurus',
+            '#2J8PJ9VLG',
+            'Flacicz',
+            '#9CJRC2LLC',
+            'toString',
+            'constructor',
+        );
+        expect(prototypeKeys).toContain('Роль: <b>toString</b> → <b>constructor</b>');
+        expect(prototypeKeys).toContain('🔄 <b>Изменение роли игрока</b>');
+
+        const emptyRole = PlayerRoleChangedFormatter.buildReport(
+            'aurus',
+            '#2J8PJ9VLG',
+            'Flacicz',
+            '#9CJRC2LLC',
+            '',
+            'member',
+        );
+        expect(emptyRole).toContain('Роль: <b></b> → <b>Участник</b>');
+
+        // Repeated format(event) calls remain deterministic and never act as an outbox poison pill
+        const formatter = new PlayerRoleChangedFormatter(
+            createClanNameReader({ '#2J8PJ9VLG': 'aurus' }),
+        );
+        const event: PlayerRoleChangedEvent = {
+            type: APPLICATION_EVENT_TYPES.playerRoleChanged,
+            clanTag: '#2J8PJ9VLG',
+            playerTag: '#9CJRC2LLC',
+            playerName: 'Flacicz',
+            oldRole: 'member',
+            newRole: '<elder & "mod">',
+            snapshotId: 11,
+        };
+        expect(formatter.format(event)).toBe(unknownNewHtmlEscaped);
+        expect(formatter.format(event)).toBe(unknownNewHtmlEscaped);
     });
 });
 

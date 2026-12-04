@@ -3,14 +3,21 @@ import { describe, expect, it } from 'vitest';
 import { extractApiTime, parseApiTimeToUnix } from '../../src/api/timeParser.js';
 
 describe('extractApiTime', () => {
-    it('strips milliseconds from standard CoC API timestamps', () => {
+    it('strips fractional seconds and trailing Z consistently', () => {
         expect(extractApiTime('20260820T084359.000Z')).toBe('20260820T084359');
         expect(extractApiTime('20260820T084359.123Z')).toBe('20260820T084359');
+        expect(extractApiTime('20260820T084359Z')).toBe('20260820T084359');
+        expect(extractApiTime('20260820T084359Z')).toBe(extractApiTime('20260820T084359.000Z'));
     });
 
-    it('preserves timestamps without fractional seconds', () => {
-        expect(extractApiTime('20240101T000000Z')).toBe('20240101T000000Z');
+    it('preserves bare timestamps and strips lone trailing Z edge cases idempotently', () => {
         expect(extractApiTime('20240101T000000')).toBe('20240101T000000');
+        expect(extractApiTime('Z')).toBe('');
+        // Repeated extraction is idempotent across all accepted formats
+        for (const input of ['20240101T000000.000Z', '20240101T000000Z', '20240101T000000']) {
+            const once = extractApiTime(input);
+            expect(extractApiTime(once)).toBe(once);
+        }
     });
 
     it('returns empty string for missing, empty, or sentinel API time', () => {

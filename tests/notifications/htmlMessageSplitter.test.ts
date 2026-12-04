@@ -317,4 +317,65 @@ describe('htmlMessageSplitter', () => {
             RangeError,
         );
     });
+
+    it('does not produce whitespace-only chunks when splitting an oversized line with leading spaces', () => {
+        const leadingSpacesHtml = `<b>   ${'A'.repeat(90)}</b>`;
+        const parts = splitHtmlMessage(leadingSpacesHtml, { maxVisibleLength: 40 });
+        expect(parts.length).toBeGreaterThanOrEqual(2);
+
+        for (const part of parts) {
+            assertValidTelegramHtml(part);
+            expect(countTelegramHtmlVisibleLength(part)).toBeLessThanOrEqual(40);
+            const bodyWithoutIndicatorAndTags = part
+                .replace(/\n\n<i>Часть \d+\/\d+<\/i>$/, '')
+                .replace(/<[^>]+>/g, '');
+            expect(bodyWithoutIndicatorAndTags.trim().length).toBeGreaterThan(0);
+        }
+
+        const reconstructed = parts
+            .map((p) => p.replace(/\n\n<i>Часть \d+\/\d+<\/i>$/, '').replace(/<[^>]+>/g, ''))
+            .join('');
+        expect(reconstructed).toBe(`   ${'A'.repeat(90)}`);
+
+        // Boundary: leading spaces followed by an HTML entity and space still wrap after the visible entity
+        const withEntityAndSpaces = `<b>   &lt;tag&gt; ${'B'.repeat(60)}</b>`;
+        const entityParts = splitHtmlMessage(withEntityAndSpaces, { maxVisibleLength: 40 });
+        expect(entityParts.length).toBeGreaterThanOrEqual(2);
+        expect(entityParts[0]).toBe('<b>   &lt;tag&gt;</b>\n\n<i>Часть 1/4</i>');
+        for (const part of entityParts) {
+            assertValidTelegramHtml(part);
+            expect(countTelegramHtmlVisibleLength(part)).toBeLessThanOrEqual(40);
+        }
+
+        // Boundary: oversized whitespace-only line terminates cleanly without empty chunks
+        const spacesOnlyParts = splitHtmlMessage(' '.repeat(80), { maxVisibleLength: 40 });
+        expect(spacesOnlyParts.length).toBeGreaterThanOrEqual(2);
+        for (const part of spacesOnlyParts) {
+            assertValidTelegramHtml(part);
+            expect(countTelegramHtmlVisibleLength(part)).toBeLessThanOrEqual(40);
+        }
+
+        // Repeated calls are deterministic
+        expect(splitHtmlMessage(leadingSpacesHtml, { maxVisibleLength: 40 })).toEqual(parts);
+    });
+
+    it('never slices raw HTML tags or entities in the empty rawChunks fallback', () => {
+        const cases = [
+            `<b>${'\n'.repeat(100)}</b>`,
+            `<a href="https://example.com/very/long/path?a=1&amp;b=2">${'\n'.repeat(100)}</a>`,
+            '\n'.repeat(100),
+        ];
+
+        for (const html of cases) {
+            const first = splitHtmlMessage(html, { maxVisibleLength: 25 });
+            const repeated = splitHtmlMessage(html, { maxVisibleLength: 25 });
+
+            expect(first).toEqual(['']);
+            expect(repeated).toEqual(first);
+            for (const part of first) {
+                assertValidTelegramHtml(part);
+                expect(countTelegramHtmlVisibleLength(part)).toBeLessThanOrEqual(25);
+            }
+        }
+    });
 });
