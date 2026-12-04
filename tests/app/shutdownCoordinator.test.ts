@@ -84,6 +84,7 @@ function makeTestConfig(dbPath: string, overrides: Partial<AppConfig> = {}): App
         baseUrl: 'https://api.clashofclans.com/v1/',
         databasePath: dbPath,
         migrationPath: MIGRATIONS_PATH,
+        snapshotRetentionDays: 90,
         attackGuidesPath: ATTACK_GUIDES_PATH,
         maxTrackedClans: 20,
         supercellToken: 'test-supercell-token',

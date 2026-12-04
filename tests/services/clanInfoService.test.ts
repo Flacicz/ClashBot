@@ -696,6 +696,81 @@ describe('ClanInfoService', () => {
             }),
         ]);
     });
+
+    it('skips identical player_snapshots across syncs while recording clan_snapshots and preserving snapshotId on role change', async () => {
+        const { db, clansRepo, subscriptionRepo, apiClient, service } = setup();
+
+        clansRepo.insertMinimalClan(CLAN_TAG);
+        subscriptionRepo.saveTelegramChat(-1001, 0, 'Players');
+        subscriptionRepo.subscribeToChat(-1001, 0, CLAN_TAG, 'players');
+
+        const members: MemberSpec[] = [
+            { tag: '#P1', name: 'Alice', role: 'member' },
+            { tag: '#P2', name: 'Bob', role: 'coLeader' },
+        ];
+        apiClient.clanData = makeClanData(CLAN_TAG, members);
+
+        // 1. Initial sync inserts 1 clan_snapshot and 2 player_snapshots
+        const first = await service.updateData(CLAN_TAG);
+        expect(first.successFlag).toBe(true);
+        expect(first.events).toHaveLength(0);
+
+        const countClanSnapshots = (): number =>
+            db.connection
+                .prepare<[], { count: number }>('SELECT COUNT(*) AS count FROM clan_snapshots;')
+                .get()?.count ?? 0;
+        const countPlayerSnapshots = (): number =>
+            db.connection
+                .prepare<[], { count: number }>('SELECT COUNT(*) AS count FROM player_snapshots;')
+                .get()?.count ?? 0;
+
+        expect(countClanSnapshots()).toBe(1);
+        expect(countPlayerSnapshots()).toBe(2);
+
+        // 2. Identical sync: clan_snapshots still records freshness, player_snapshots stays unchanged
+        const second = await service.updateData(CLAN_TAG);
+        expect(second.successFlag).toBe(true);
+        expect(second.events).toHaveLength(0);
+        expect(countClanSnapshots()).toBe(2);
+        expect(countPlayerSnapshots()).toBe(2);
+        expect(clansRepo.getLatestSnapshotCreatedAt(CLAN_TAG)).toBeTypeOf('number');
+
+        const priorP1SnapshotId = db.connection
+            .prepare<[string, string], { id: number }>(
+                'SELECT MAX(id) AS id FROM player_snapshots WHERE clan_tag = ? AND player_tag = ?;',
+            )
+            .get(CLAN_TAG, '#P1')?.id;
+        expect(priorP1SnapshotId).toBeTypeOf('number');
+
+        // 3. Role-only change for #P1 (Bob unchanged): inserts only #P1 and emits PlayerRoleChangedEvent with the new snapshotId
+        apiClient.clanData = makeClanData(CLAN_TAG, [
+            { tag: '#P1', name: 'Alice', role: 'admin' },
+            { tag: '#P2', name: 'Bob', role: 'coLeader' },
+        ]);
+        const third = await service.updateData(CLAN_TAG);
+        expect(third.successFlag).toBe(true);
+        expect(countClanSnapshots()).toBe(3);
+        expect(countPlayerSnapshots()).toBe(3);
+
+        const roleEvents = third.events.filter((e) => e.type === 'PlayerRoleChangedEvent');
+        expect(roleEvents).toHaveLength(1);
+        const roleEvent = roleEvents[0];
+        expect(roleEvent).toMatchObject({
+            clanTag: CLAN_TAG,
+            playerTag: '#P1',
+            playerName: 'Alice',
+            oldRole: 'member',
+            newRole: 'admin',
+        });
+
+        const latestP1SnapshotId = db.connection
+            .prepare<[string, string], { id: number }>(
+                'SELECT MAX(id) AS id FROM player_snapshots WHERE clan_tag = ? AND player_tag = ?;',
+            )
+            .get(CLAN_TAG, '#P1')?.id;
+        expect(latestP1SnapshotId).toBeGreaterThan(priorP1SnapshotId ?? 0);
+        expect(roleEvent?.snapshotId).toBe(latestP1SnapshotId);
+    });
 });
 
 describe('detectRoleChanges', () => {

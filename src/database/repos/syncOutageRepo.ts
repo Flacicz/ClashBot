@@ -102,4 +102,22 @@ export class SyncOutageRepo {
             },
         );
     }
+
+    deleteRecoveredBefore(cutoffTimestampSeconds: number): number {
+        return runRepoQuery(
+            REPO_NAME,
+            'delete expired recovered synchronization outages',
+            { cutoffTimestampSeconds },
+            () => {
+                const result = getConnection(this.source)
+                    .prepare<[number]>(
+                        `DELETE FROM sync_outages
+                         WHERE recovered_at IS NOT NULL
+                           AND recovered_at < ?;`,
+                    )
+                    .run(cutoffTimestampSeconds);
+                return result.changes;
+            },
+        );
+    }
 }

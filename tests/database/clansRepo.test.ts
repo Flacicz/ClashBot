@@ -646,6 +646,187 @@ describe('ClansRepo', () => {
         ]);
     });
 
+    it('skips identical player snapshots per clan and inserts whenever any tracked field changes', () => {
+        const { db, repo } = createMigratedDb();
+
+        repo.saveClan(makeClan({ tag: '#CLAN1' }));
+        repo.saveClan(makeClan({ tag: '#CLAN2', name: 'Second Clan' }));
+        repo.savePlayers([
+            { tag: '#P1', name: 'Alice', clanTag: '#CLAN1' },
+            { tag: '#P2', name: 'Bob', clanTag: '#CLAN1' },
+        ]);
+
+        const baseP1 = makePlayerSnapshot({ playerTag: '#P1', clanTag: '#CLAN1' });
+        const baseP2 = makePlayerSnapshot({
+            playerTag: '#P2',
+            clanTag: '#CLAN1',
+            clanRank: 2,
+            trophies: 4900,
+        });
+
+        // Initial insert (also deduplicates identical repeat inside the same call)
+        const firstIds = repo.savePlayerSnapshots([baseP1, baseP1, baseP2]);
+        expect(firstIds.size).toBe(2);
+
+        const countSnapshots = (): number =>
+            db.connection
+                .prepare<[], { count: number }>('SELECT COUNT(*) AS count FROM player_snapshots;')
+                .get()?.count ?? 0;
+        expect(countSnapshots()).toBe(2);
+
+        // Fully identical repeat inserts zero new rows
+        const secondIds = repo.savePlayerSnapshots([baseP1, baseP2]);
+        expect(secondIds.size).toBe(0);
+        expect(countSnapshots()).toBe(2);
+
+        // Changing any one of the 10 tracked fields inserts a new row
+        const mutations: readonly Partial<PlayerSnapshot>[] = [
+            { role: 'admin' },
+            { townHallLevel: 16 },
+            { expLevel: 211 },
+            { clanRank: 3 },
+            { leagueId: 29000023 },
+            { builderBaseLeagueId: 44000011 },
+            { trophies: 5250 },
+            { builderBaseTrophies: 3150 },
+            { donations: 1550 },
+            { donationsReceived: 850 },
+        ];
+
+        let currentP1 = baseP1;
+        let expectedCount = 2;
+        for (const mutation of mutations) {
+            currentP1 = { ...currentP1, ...mutation };
+            const ids = repo.savePlayerSnapshots([currentP1, baseP2]);
+            expectedCount += 1;
+            expect(ids.has('#P1')).toBe(true);
+            expect(ids.has('#P2')).toBe(false);
+            expect(countSnapshots()).toBe(expectedCount);
+        }
+
+        // Same player in another clan is tracked per (clan_tag, player_tag)
+        const otherClanP1 = { ...currentP1, clanTag: '#CLAN2' };
+        const otherClanIds = repo.savePlayerSnapshots([otherClanP1]);
+        expect(otherClanIds.has('#P1')).toBe(true);
+        expect(countSnapshots()).toBe(expectedCount + 1);
+
+        // Repeating the same snapshot in #CLAN2 is skipped
+        expect(repo.savePlayerSnapshots([otherClanP1]).size).toBe(0);
+        expect(countSnapshots()).toBe(expectedCount + 1);
+    });
+
+    it('deletes expired clan and player snapshots while always preserving the latest snapshot per clan and per player', () => {
+        const { db, repo } = createMigratedDb();
+
+        repo.saveClan(makeClan({ tag: '#CLAN1' }));
+        repo.saveClan(makeClan({ tag: '#CLAN2', name: 'Untracked Clan' }));
+        repo.disableTracking('#CLAN2');
+        repo.savePlayers([
+            { tag: '#P1', name: 'Alice', clanTag: '#CLAN1' },
+            { tag: '#P2', name: 'Bob', clanTag: '#CLAN1' },
+        ]);
+
+        const cutoff = 1_700_000_000;
+
+        // #CLAN1: 2 old + 1 recent clan snapshots -> delete 2 old, keep recent
+        repo.saveClanSnapshot(makeClanSnapshot({ clanTag: '#CLAN1', clanPoints: 100 }));
+        repo.saveClanSnapshot(makeClanSnapshot({ clanTag: '#CLAN1', clanPoints: 200 }));
+        repo.saveClanSnapshot(makeClanSnapshot({ clanTag: '#CLAN1', clanPoints: 300 }));
+        // #CLAN2: 2 old clan snapshots only -> delete oldest, MUST preserve latest even though expired
+        repo.saveClanSnapshot(makeClanSnapshot({ clanTag: '#CLAN2', clanPoints: 400 }));
+        repo.saveClanSnapshot(makeClanSnapshot({ clanTag: '#CLAN2', clanPoints: 500 }));
+
+        const clanSnapshotRows = db.connection
+            .prepare<[], { id: number; clan_tag: string; clan_points: number }>(
+                'SELECT id, clan_tag, clan_points FROM clan_snapshots ORDER BY id ASC;',
+            )
+            .all();
+        const clanTimestamps = [cutoff - 300, cutoff - 100, cutoff, cutoff - 500, cutoff - 200];
+        for (let i = 0; i < clanSnapshotRows.length; i += 1) {
+            const row = clanSnapshotRows[i];
+            const ts = clanTimestamps[i];
+            if (row !== undefined && ts !== undefined) {
+                db.connection
+                    .prepare('UPDATE clan_snapshots SET created_at = ? WHERE id = ?;')
+                    .run(ts, row.id);
+            }
+        }
+
+        // #P1 in #CLAN1: 2 old + 1 recent; #P2 in #CLAN1: 2 old only; #P1 in #CLAN2: 1 old only
+        repo.savePlayerSnapshots([
+            makePlayerSnapshot({ playerTag: '#P1', clanTag: '#CLAN1', trophies: 5000 }),
+        ]);
+        repo.savePlayerSnapshots([
+            makePlayerSnapshot({ playerTag: '#P1', clanTag: '#CLAN1', trophies: 5100 }),
+        ]);
+        repo.savePlayerSnapshots([
+            makePlayerSnapshot({ playerTag: '#P1', clanTag: '#CLAN1', trophies: 5200 }),
+        ]);
+        repo.savePlayerSnapshots([
+            makePlayerSnapshot({ playerTag: '#P2', clanTag: '#CLAN1', trophies: 4000 }),
+        ]);
+        repo.savePlayerSnapshots([
+            makePlayerSnapshot({ playerTag: '#P2', clanTag: '#CLAN1', trophies: 4100 }),
+        ]);
+        repo.savePlayerSnapshots([
+            makePlayerSnapshot({ playerTag: '#P1', clanTag: '#CLAN2', trophies: 5050 }),
+        ]);
+
+        const playerSnapshotRows = db.connection
+            .prepare<[], { id: number; player_tag: string; clan_tag: string; trophies: number }>(
+                'SELECT id, player_tag, clan_tag, trophies FROM player_snapshots ORDER BY id ASC;',
+            )
+            .all();
+        const playerTimestamps = [
+            cutoff - 300,
+            cutoff - 100,
+            cutoff,
+            cutoff - 500,
+            cutoff - 200,
+            cutoff - 400,
+        ];
+        for (let i = 0; i < playerSnapshotRows.length; i += 1) {
+            const row = playerSnapshotRows[i];
+            const ts = playerTimestamps[i];
+            if (row !== undefined && ts !== undefined) {
+                db.connection
+                    .prepare('UPDATE player_snapshots SET created_at = ? WHERE id = ?;')
+                    .run(ts, row.id);
+            }
+        }
+
+        const deletedClans = repo.deleteExpiredClanSnapshots(cutoff);
+        const deletedPlayers = repo.deleteExpiredPlayerSnapshots(cutoff);
+
+        expect(deletedClans).toBe(3);
+        expect(deletedPlayers).toBe(3);
+
+        const remainingClanSnapshots = db.connection
+            .prepare<[], { clan_tag: string; clan_points: number }>(
+                'SELECT clan_tag, clan_points FROM clan_snapshots ORDER BY id ASC;',
+            )
+            .all();
+        expect(remainingClanSnapshots).toEqual([
+            { clan_tag: '#CLAN1', clan_points: 300 },
+            { clan_tag: '#CLAN2', clan_points: 500 },
+        ]);
+
+        const remainingPlayerSnapshots = db.connection
+            .prepare<[], { player_tag: string; clan_tag: string; trophies: number }>(
+                'SELECT player_tag, clan_tag, trophies FROM player_snapshots ORDER BY id ASC;',
+            )
+            .all();
+        expect(remainingPlayerSnapshots).toEqual([
+            { player_tag: '#P1', clan_tag: '#CLAN1', trophies: 5200 },
+            { player_tag: '#P2', clan_tag: '#CLAN1', trophies: 4100 },
+            { player_tag: '#P1', clan_tag: '#CLAN2', trophies: 5050 },
+        ]);
+
+        // Re-running cleanup at the same cutoff is a no-op
+        expect(repo.deleteExpiredClanSnapshots(cutoff)).toBe(0);
+        expect(repo.deleteExpiredPlayerSnapshots(cutoff)).toBe(0);
+    });
+
     it('rolls back repository writes cleanly when enclosing TransactionManager transaction fails', () => {
         const { tx, repo } = createMigratedDb();
 

@@ -102,6 +102,43 @@ describe('SyncOutageRepo', () => {
         expect(repo.getOpenOutageId('#CLAN2', 'ClanInfoService')).toBe(otherClanOutage.id);
     });
 
+    it('deletes only recovered outages older than the retention cutoff while preserving open and recent ones', () => {
+        const { db, repo } = setup();
+        seedClan(db, '#CLAN1');
+
+        const cutoff = 1_700_000_000;
+
+        // 1. Expired recovered outage -> must be deleted
+        const expiredRecovered = repo.recordFailure('#CLAN1', 'ClanInfoService');
+        repo.markRecovered(expiredRecovered.id);
+        db.connection
+            .prepare('UPDATE sync_outages SET started_at = ?, recovered_at = ? WHERE id = ?;')
+            .run(cutoff - 500, cutoff - 1, expiredRecovered.id);
+
+        // 2. Boundary recovered outage (recovered_at === cutoff) -> must be preserved
+        const boundaryRecovered = repo.recordFailure('#CLAN1', 'ClanInfoService');
+        repo.markRecovered(boundaryRecovered.id);
+        db.connection
+            .prepare('UPDATE sync_outages SET started_at = ?, recovered_at = ? WHERE id = ?;')
+            .run(cutoff - 400, cutoff, boundaryRecovered.id);
+
+        // 3. Open outage started long before cutoff -> must NEVER be deleted
+        const oldOpen = repo.recordFailure('#CLAN1', 'ClanwarService');
+        db.connection
+            .prepare('UPDATE sync_outages SET started_at = ? WHERE id = ?;')
+            .run(cutoff - 10_000, oldOpen.id);
+
+        expect(repo.deleteRecoveredBefore(cutoff)).toBe(1);
+        expect(repo.deleteRecoveredBefore(cutoff)).toBe(0);
+
+        const remainingIds = db.connection
+            .prepare<[], { id: number }>('SELECT id FROM sync_outages ORDER BY id ASC;')
+            .all()
+            .map((row) => row.id);
+        expect(remainingIds).toEqual([boundaryRecovered.id, oldOpen.id]);
+        expect(repo.getOpenOutageId('#CLAN1', 'ClanwarService')).toBe(oldOpen.id);
+    });
+
     it('throws DatabaseError when recording a failure for a non-existent clan', () => {
         const { repo } = setup();
 

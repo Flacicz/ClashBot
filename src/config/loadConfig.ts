@@ -174,6 +174,7 @@ export function loadConfig(configPath: string, options?: LoadConfigOptions): App
         baseUrl: jsonData.api.base_url,
         databasePath: jsonData.database.path,
         migrationPath: jsonData.database.migrations_path,
+        snapshotRetentionDays: jsonData.database.snapshot_retention_days,
         attackGuidesPath: jsonData.telegram.attack_guides_path,
         maxTrackedClans: jsonData.limits.max_tracked_clans,
         supercellToken: envResult.data.SUPERCELL_TOKEN,

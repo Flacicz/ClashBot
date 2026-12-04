@@ -76,6 +76,7 @@ ClashBot — автономный сервис мониторинга клано
 | `api.base_url` | `baseUrl` | `string` | `'https://api.clashofclans.com/v1/'` | Прямой базовый URL Clash of Clans API (валидный `https://`-URL) |
 | `database.path` | `databasePath` | `string` | `'data/database.sqlite'` | Путь к файлу SQLite (непустой) |
 | `database.migrations_path` | `migrationPath` | `string` | `'migrations'` | Каталог `.sql`-миграций (непустой) |
+| `database.snapshot_retention_days` | `snapshotRetentionDays` | `number` (int `>= 1`) | `90` | Срок хранения старых `clan_snapshots`, `player_snapshots` и закрытых `sync_outages` в днях (последние снапшоты каждого клана и игрока всегда сохраняются) |
 | `telegram.attack_guides_path` | `attackGuidesPath` | `string` | `'resources/telegram/attack_guides.json'` | Путь к JSON-каталогу видео-гайдов (непустой) |
 | `limits.max_tracked_clans` | `maxTrackedClans` | `number` (int `>= 1`) | `20` | Максимальное число отслеживаемых кланов на инстанс ClashBot |
 
@@ -142,6 +143,7 @@ ClashBot — автономный сервис мониторинга клано
 | `cycleIntervalMs` | `15 * 60 * 1000` (15 мин) | Целевой интервал опроса каждого отслеживаемого клана по расписанию `next_due` (без накопления дрейфа от длительности обхода) |
 | `clanLoadRetryDelayMs` | `30 * 1000` (30 с) | Пауза при `DatabaseError` во время чтения списка отслеживаемых кланов |
 | `retryPolicy` | `maxAttempts = 3`, `initialDelayMs = 2000`, `linear` | Повторы отдельного сервиса (задержка `2 с` перед 2-й и `2 с` перед 3-й попыткой) |
+| `retentionCleanupIntervalMs` | `24 * 60 * 60 * 1000` (24 ч) | Интервал фоновой очистки устаревших `clan_snapshots`, `player_snapshots` и закрытых `sync_outages` старше `database.snapshot_retention_days` (с сохранением последних снапшотов) |
 
 На каждой итерации `syncAll()`:
 1. Загружает активные теги кланов через `clansRepo.getTrackedClans()` (`tracking_enabled = 1`), очищает из `nextDueByClan` снятые с отслеживания кланы и выбирает созревшие кланы (`due <= now`), ставя впервые обнаруженные кланы в начало очереди.

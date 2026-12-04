@@ -1833,6 +1833,7 @@ describe('MigratorManager', () => {
             baseUrl: 'https://api.clashofclans.com/v1/',
             databasePath: dbPath,
             migrationPath: emptyMigrationsDir,
+            snapshotRetentionDays: 90,
             attackGuidesPath: path.resolve(
                 import.meta.dirname,
                 '../../resources/telegram/attack_guides.json',

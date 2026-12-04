@@ -6,6 +6,7 @@ export const DEFAULT_TUNNEL_BASE_URL = 'https://localhost:8080/v1';
 export const DEFAULT_BASE_URL = 'https://api.clashofclans.com/v1/';
 export const DEFAULT_DATABASE_PATH = 'data/database.sqlite';
 export const DEFAULT_MIGRATION_PATH = 'migrations';
+export const DEFAULT_SNAPSHOT_RETENTION_DAYS = 90;
 export const DEFAULT_ATTACK_GUIDES_PATH = 'resources/telegram/attack_guides.json';
 export const DEFAULT_MAX_TRACKED_CLANS = 20;
 
@@ -110,6 +111,11 @@ const databaseConfigSchema = z
             .string()
             .min(1, 'database.migrations_path must not be empty')
             .default(DEFAULT_MIGRATION_PATH),
+        snapshot_retention_days: z
+            .number()
+            .int('database.snapshot_retention_days must be an integer')
+            .positive('database.snapshot_retention_days must be a positive integer')
+            .default(DEFAULT_SNAPSHOT_RETENTION_DAYS),
     })
     .default({});
 
@@ -177,6 +183,7 @@ export interface AppConfig {
     readonly baseUrl: string;
     readonly databasePath: string;
     readonly migrationPath: string;
+    readonly snapshotRetentionDays: number;
     readonly attackGuidesPath: string;
     readonly maxTrackedClans: number;
     readonly supercellToken: string;

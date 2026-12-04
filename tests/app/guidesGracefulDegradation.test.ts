@@ -85,6 +85,7 @@ function makeTestConfig(
         baseUrl: 'https://api.clashofclans.com/v1/',
         databasePath: dbPath,
         migrationPath: MIGRATIONS_PATH,
+        snapshotRetentionDays: 90,
         attackGuidesPath,
         maxTrackedClans: 20,
         supercellToken: 'test-supercell-token',

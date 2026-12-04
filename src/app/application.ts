@@ -216,7 +216,12 @@ export async function createApplication(
             syncOutageRepo,
             transactions,
             recorder,
-            { clock, logger, ...options.clanManagerOptions },
+            {
+                clock,
+                logger,
+                snapshotRetentionDays: config.snapshotRetentionDays,
+                ...options.clanManagerOptions,
+            },
         );
 
         const telegramBotService: TelegramPollingService =

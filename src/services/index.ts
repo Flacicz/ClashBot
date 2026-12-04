@@ -6,10 +6,13 @@ export {
 export {
     ClanManager,
     DEFAULT_CLAN_LOAD_RETRY_DELAY_MS,
+    DEFAULT_RETENTION_CLEANUP_INTERVAL_MS,
     DEFAULT_SYNC_CYCLE_INTERVAL_MS,
     DEFAULT_SYNC_MAX_ATTEMPTS,
     DEFAULT_SYNC_RETRY_DELAY_MS,
+    SECONDS_PER_DAY,
     type ClanManagerOptions,
+    type RetentionCleanupResult,
     type TrackedClansReader,
     type WakeableClanManager,
 } from './clanManager.js';
