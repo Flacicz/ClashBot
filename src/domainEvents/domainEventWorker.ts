@@ -8,11 +8,11 @@ import {
 import { RetryPolicy } from '../database/retryPolicy.js';
 import type { TransactionManager } from '../database/transactionManager.js';
 import type { ApplicationEvent } from '../events/applicationEvents.js';
-import type { Logger } from '../logging/logger.js';
+import { describeError, type Logger } from '../logging/logger.js';
 import type {
     DomainEventMaterializer,
     WakeableNotificationWorker,
-} from '../notifications/notificationService.js';
+} from '../notifications/notificationContracts.js';
 import { DomainEventPayloadDeserializer } from './domainEventPayloadDeserializer.js';
 
 export const DEFAULT_DOMAIN_EVENT_POLL_INTERVAL_MS = 1_000;
@@ -220,7 +220,7 @@ export class DomainEventWorker {
                     return;
                 }
 
-                const errorMessage = error instanceof Error ? error.message : String(error);
+                const errorMessage = describeError(error);
                 this.handleFailure(destination, errorMessage);
 
                 if (this.shouldStop(signal)) {

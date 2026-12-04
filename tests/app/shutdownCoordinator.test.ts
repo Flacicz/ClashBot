@@ -433,4 +433,93 @@ describe('ShutdownCoordinator and application lifecycle', () => {
         expect(crashCoordinator.crashed).toBe(true);
         expect(crashResult.failedComponents).toContain('crashingWorker');
     });
+
+    it('returns EXIT_FAILURE (1) from main() when shutdown completes within budget with failed closer, stopAction, or post-abort loop error', async () => {
+        // Case 1: closer throws during normal SIGTERM shutdown (crashed === false, completedWithinBudget === true)
+        const closerSignalSource = new FakeSignalSource();
+        const closerLoggerBundle = createBufferingLogger();
+        const closerCoordinator = new ShutdownCoordinator({
+            clock: new FakeClock(1_700_000_000_000),
+            logger: closerLoggerBundle.logger,
+        });
+        closerCoordinator.addCloser('sqlite', () => {
+            throw new Error('simulated sqlite close failure');
+        });
+
+        const closerMainPromise = main([], {
+            logger: closerLoggerBundle.logger,
+            coordinator: closerCoordinator,
+            signalSource: closerSignalSource,
+            loadConfig: () => makeTestConfig(':memory:'),
+            createApplication: () =>
+                Promise.resolve({
+                    start: () => undefined,
+                } as unknown as Awaited<ReturnType<typeof createApplication>>),
+        });
+
+        await Promise.resolve();
+        await Promise.resolve();
+        closerSignalSource.emit('SIGTERM');
+
+        const closerExitCode = await closerMainPromise;
+        expect(closerExitCode).toBe(EXIT_FAILURE);
+        expect(closerCoordinator.crashed).toBe(false);
+        expect(closerSignalSource.listenerCount('SIGTERM')).toBe(0);
+        const closerLogs = closerLoggerBundle.lines.join('');
+        expect(closerLogs).toContain('[Main] Shutdown completed with failed components');
+        expect(closerLogs).toContain('close:sqlite');
+        expect(closerLogs).not.toContain('[Main] Shutdown completed successfully');
+
+        // Case 2: stopAction and post-abort loop both fail during shutdown; repeated shutdown() stays failed
+        const multiSignalSource = new FakeSignalSource();
+        const multiLoggerBundle = createBufferingLogger();
+        const multiCoordinator = new ShutdownCoordinator({
+            clock: new FakeClock(1_700_000_000_000),
+            logger: multiLoggerBundle.logger,
+        });
+        multiCoordinator.addStopAction('botStop', () => {
+            throw new Error('stop action failure');
+        });
+        multiCoordinator.startLoop('postAbortFailingLoop', async (signal) => {
+            await new Promise<void>((resolve) => {
+                signal.addEventListener(
+                    'abort',
+                    () => {
+                        resolve();
+                    },
+                    { once: true },
+                );
+            });
+            throw new Error('loop failed after abort');
+        });
+
+        const multiMainPromise = main([], {
+            logger: multiLoggerBundle.logger,
+            coordinator: multiCoordinator,
+            signalSource: multiSignalSource,
+            loadConfig: () => makeTestConfig(':memory:'),
+            createApplication: () =>
+                Promise.resolve({
+                    start: () => undefined,
+                } as unknown as Awaited<ReturnType<typeof createApplication>>),
+        });
+
+        await Promise.resolve();
+        await Promise.resolve();
+        multiSignalSource.emit('SIGINT');
+
+        const multiExitCode = await multiMainPromise;
+        expect(multiExitCode).toBe(EXIT_FAILURE);
+        expect(multiCoordinator.crashed).toBe(false);
+
+        // Repeated shutdown() returns the exact same failed components idempotently
+        const repeatedResult = await multiCoordinator.shutdown();
+        expect(repeatedResult.completedWithinBudget).toBe(true);
+        expect(repeatedResult.failedComponents).toEqual(
+            expect.arrayContaining(['stop:botStop', 'postAbortFailingLoop']),
+        );
+        expect(multiLoggerBundle.lines.join('')).not.toContain(
+            '[Main] Shutdown completed successfully',
+        );
+    });
 });

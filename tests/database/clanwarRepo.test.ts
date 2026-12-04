@@ -18,6 +18,7 @@ import {
     type ClanwarClan,
     type ClanwarMember,
 } from '../../src/database/index.js';
+import * as clanwarRepoModule from '../../src/database/repos/clanwarRepo.js';
 
 const REAL_MIGRATIONS_PATH = path.resolve(import.meta.dirname, '../../migrations');
 
@@ -1470,5 +1471,972 @@ describe('ClanwarRepo', () => {
             periodEnd: 3_200,
         });
         expect(repo.getClanwarAnalyticsWindowBounds(current, 0)).toBeNull();
+    });
+
+    describe('characterization (W6-01)', () => {
+        it('matches runtime exports snapshot of clanwarRepo module (values and classes)', () => {
+            expect(Object.keys(clanwarRepoModule).sort()).toEqual([
+                'CLAN_SIDES',
+                'ClanType',
+                'ClanwarOutcome',
+                'ClanwarRepo',
+                'WAR_TYPES',
+                'WarTypes',
+                'calculateClanwarOutcome',
+            ]);
+            expect(clanwarRepoModule.ClanwarRepo).toBe(ClanwarRepo);
+            expect(clanwarRepoModule.ClanwarRepo.name).toBe('ClanwarRepo');
+            expect(clanwarRepoModule.calculateClanwarOutcome).toBe(calculateClanwarOutcome);
+            expect(clanwarRepoModule.CLAN_SIDES).toEqual({ home: 'home', opponent: 'opponent' });
+            expect(clanwarRepoModule.ClanType).toEqual({ Home: 'home', Opponent: 'opponent' });
+            expect(clanwarRepoModule.WAR_TYPES).toEqual({
+                regular: 'regular',
+                cwl: 'cwl',
+                friendly: 'friendly',
+            });
+            expect(clanwarRepoModule.WarTypes).toEqual({
+                Regular: 'regular',
+                CWL: 'cwl',
+                Friendly: 'friendly',
+            });
+            expect(clanwarRepoModule.ClanwarOutcome).toEqual({
+                Victory: 'victory',
+                Defeat: 'defeat',
+                Draw: 'draw',
+            });
+        });
+
+        it('characterizes getActiveWar priority (inWar > preparation), end_time boundaries (= now / < now), warType filter, and tie-breakers', () => {
+            const { db, repo } = setup();
+            const leagueRepo = new ClanwarsLeagueRepo(db);
+            const cwlSeasonId = leagueRepo.saveCWLSeason({
+                clanTag: '#HOME',
+                seasonId: '2026-12',
+            });
+
+            // 1) Newer preparation regular war vs older inWar regular war
+            const prepRef = repo.saveCompleteClanwarData(
+                makeWar({
+                    warUID: 'aw-reg-prep',
+                    state: 'preparation',
+                    warType: WarTypes.Regular,
+                    preparationStartTime: 5_000,
+                    startTime: 6_000,
+                    endTime: 10_000,
+                }),
+                {
+                    home: makeHomeClan({ stars: 0, destructionPercentage: 0 }),
+                    opponent: makeOpponentClan({
+                        clanTag: '#OPP-PREP',
+                        clanName: 'Prep Opp',
+                        stars: 0,
+                        destructionPercentage: 0,
+                    }),
+                },
+                [],
+                { home: [], opponent: [] },
+                7_001,
+            );
+
+            const inWarRef = repo.saveCompleteClanwarData(
+                makeWar({
+                    warUID: 'aw-reg-inwar',
+                    state: 'inWar',
+                    warType: WarTypes.Regular,
+                    preparationStartTime: 4_000,
+                    startTime: 5_000,
+                    endTime: 9_000,
+                }),
+                {
+                    home: makeHomeClan({ stars: 6, destructionPercentage: 75.5 }),
+                    opponent: makeOpponentClan({
+                        clanTag: '#OPP-INWAR',
+                        clanName: 'InWar Opp',
+                        stars: 4,
+                        destructionPercentage: 60.0,
+                    }),
+                },
+                [
+                    {
+                        attackerTag: '#H1',
+                        defenderTag: '#O1',
+                        attackerClanTag: '#HOME',
+                        defenderClanTag: '#OPP-INWAR',
+                        attackerPosition: 2,
+                        defenderPosition: 1,
+                        stars: 3,
+                        destructionPercentage: 100,
+                        orderNum: 1,
+                        duration: 95,
+                    },
+                ],
+                {
+                    home: [
+                        {
+                            clanTag: '#HOME',
+                            playerTag: '#H2',
+                            playerName: 'Beta',
+                            townhallLevel: 15,
+                            mapPosition: 5,
+                        },
+                        {
+                            clanTag: '#HOME',
+                            playerTag: '#H1',
+                            playerName: 'Alpha',
+                            townhallLevel: 16,
+                            mapPosition: 2,
+                        },
+                    ],
+                    opponent: [
+                        {
+                            clanTag: '#OPP-INWAR',
+                            playerTag: '#O1',
+                            playerName: 'Opp1',
+                            townhallLevel: 16,
+                            mapPosition: 1,
+                        },
+                    ],
+                },
+                7_002,
+            );
+
+            // warEnded with future end_time MUST be ignored
+            repo.saveCompleteClanwarData(
+                makeWar({
+                    warUID: 'aw-reg-ended',
+                    state: 'warEnded',
+                    warType: WarTypes.Regular,
+                    preparationStartTime: 6_000,
+                    startTime: 7_000,
+                    endTime: 12_000,
+                }),
+                { home: makeHomeClan(), opponent: makeOpponentClan({ clanTag: '#OPP-ENDED' }) },
+                [],
+                { home: [], opponent: [] },
+                7_003,
+            );
+
+            // War row without war_clans rows MUST be ignored (INNER JOIN war_clans)
+            repo.saveClanwar(
+                makeWar({
+                    warUID: 'aw-no-clans',
+                    state: 'inWar',
+                    warType: WarTypes.Regular,
+                    preparationStartTime: 8_000,
+                    startTime: 9_000,
+                    endTime: 20_000,
+                }),
+                7_004,
+            );
+
+            // Active CWL, Friendly, and #OTHER clan wars for warType & clan isolation
+            const cwlRef = repo.saveCompleteClanwarData(
+                makeWar({
+                    warUID: 'aw-cwl-inwar',
+                    state: 'inWar',
+                    warType: WarTypes.CWL,
+                    attacksPerMember: 1,
+                    preparationStartTime: 4_500,
+                    startTime: 5_500,
+                    endTime: 9_500,
+                    seasonId: cwlSeasonId,
+                    roundNumber: 2,
+                }),
+                { home: makeHomeClan(), opponent: makeOpponentClan({ clanTag: '#OPP-CWL' }) },
+                [],
+                { home: [], opponent: [] },
+                7_005,
+            );
+
+            const friendlyRef = repo.saveCompleteClanwarData(
+                makeWar({
+                    warUID: 'aw-friendly-prep',
+                    state: 'preparation',
+                    warType: WarTypes.Friendly,
+                    preparationStartTime: 4_800,
+                    startTime: 5_800,
+                    endTime: 9_800,
+                }),
+                { home: makeHomeClan(), opponent: makeOpponentClan({ clanTag: '#OPP-FR' }) },
+                [],
+                { home: [], opponent: [] },
+                7_006,
+            );
+
+            repo.saveCompleteClanwarData(
+                makeWar({
+                    warUID: 'aw-other-clan',
+                    clanTag: '#OTHER',
+                    state: 'inWar',
+                    warType: WarTypes.Regular,
+                    preparationStartTime: 7_000,
+                    startTime: 8_000,
+                    endTime: 15_000,
+                }),
+                {
+                    home: makeHomeClan({ clanTag: '#OTHER', clanName: 'Other Clan' }),
+                    opponent: makeOpponentClan({ clanTag: '#OPP-OTHER' }),
+                },
+                [],
+                { home: [], opponent: [] },
+                7_007,
+            );
+
+            // inWar wins over newer preparation when end_time > now (including fractional truncation)
+            const activeInWar = repo.getActiveWar('#HOME', WarTypes.Regular, 8_999.9);
+            expect(activeInWar).toEqual({
+                warId: inWarRef.warId,
+                clanTag: '#HOME',
+                state: 'inWar',
+                warType: WarTypes.Regular,
+                teamSize: 3,
+                attacksPerMember: 2,
+                preparationStartTime: 4_000,
+                startTime: 5_000,
+                endTime: 9_000,
+                seasonId: null,
+                roundNumber: null,
+                lastObservedAt: 7_002,
+                home: {
+                    clanTag: '#HOME',
+                    clanName: 'Home Clan',
+                    stars: 6,
+                    destructionPercentage: 75.5,
+                },
+                opponent: {
+                    clanTag: '#OPP-INWAR',
+                    clanName: 'InWar Opp',
+                    stars: 4,
+                    destructionPercentage: 60.0,
+                },
+                homeMembers: [
+                    { playerTag: '#H1', playerName: 'Alpha', mapPosition: 2, attacksUsed: 1 },
+                    { playerTag: '#H2', playerName: 'Beta', mapPosition: 5, attacksUsed: 0 },
+                ],
+            });
+
+            // At exact end_time === now (9_000): inWar is excluded, falls back to active preparation war
+            const activePrep = repo.getActiveWar('#HOME', WarTypes.Regular, 9_000);
+            expect(activePrep?.warId).toBe(prepRef.warId);
+            expect(activePrep?.state).toBe('preparation');
+
+            // At end_time === now (10_000) and end_time < now (10_001) for preparation war -> null
+            expect(repo.getActiveWar('#HOME', WarTypes.Regular, 10_000)).toBeNull();
+            expect(repo.getActiveWar('#HOME', WarTypes.Regular, 10_001)).toBeNull();
+
+            // warType filter returns CWL and Friendly independently with exact end_time > now cutoff
+            const activeCwl = repo.getActiveWar('#HOME', WarTypes.CWL, 9_499);
+            expect(activeCwl).toMatchObject({
+                warId: cwlRef.warId,
+                warType: WarTypes.CWL,
+                seasonId: cwlSeasonId,
+                roundNumber: 2,
+            });
+            expect(repo.getActiveWar('#HOME', WarTypes.CWL, 9_500)).toBeNull();
+
+            const activeFriendly = repo.getActiveWar('#HOME', WarTypes.Friendly, 9_799);
+            expect(activeFriendly?.warId).toBe(friendlyRef.warId);
+            expect(repo.getActiveWar('#HOME', WarTypes.Friendly, 9_800)).toBeNull();
+
+            // Tie-breaker among two active inWar wars: higher preparation_start_time, then higher war_id
+            const inWarTieA = repo.saveCompleteClanwarData(
+                makeWar({
+                    warUID: 'aw-tie-a',
+                    state: 'inWar',
+                    warType: WarTypes.Regular,
+                    preparationStartTime: 4_500,
+                    startTime: 5_500,
+                    endTime: 9_200,
+                }),
+                { home: makeHomeClan(), opponent: makeOpponentClan({ clanTag: '#OPP-TA' }) },
+                [],
+                { home: [], opponent: [] },
+            );
+            const inWarTieB = repo.saveCompleteClanwarData(
+                makeWar({
+                    warUID: 'aw-tie-b',
+                    state: 'inWar',
+                    warType: WarTypes.Regular,
+                    preparationStartTime: 4_500,
+                    startTime: 5_500,
+                    endTime: 9_200,
+                }),
+                { home: makeHomeClan(), opponent: makeOpponentClan({ clanTag: '#OPP-TB' }) },
+                [],
+                { home: [], opponent: [] },
+            );
+            expect(inWarTieB.warId).toBeGreaterThan(inWarTieA.warId);
+            expect(repo.getActiveWar('#HOME', WarTypes.Regular, 8_000)?.warId).toBe(
+                inWarTieB.warId,
+            );
+        });
+
+        it('characterizes getWarMemberAttackCounts (home side only, 0 attacks, ordering, cross-war isolation, empty roster)', () => {
+            const { repo } = setup();
+
+            const ref = repo.saveCompleteClanwarData(
+                makeWar({ warUID: 'wmac-1', state: 'inWar' }),
+                { home: makeHomeClan(), opponent: makeOpponentClan({ clanTag: '#OPP-WMAC' }) },
+                [
+                    // Home #H1 makes 2 attacks
+                    {
+                        attackerTag: '#H1',
+                        defenderTag: '#O1',
+                        attackerClanTag: '#HOME',
+                        defenderClanTag: '#OPP-WMAC',
+                        attackerPosition: 2,
+                        defenderPosition: 1,
+                        stars: 3,
+                        destructionPercentage: 100,
+                        orderNum: 1,
+                        duration: 90,
+                    },
+                    {
+                        attackerTag: '#H1',
+                        defenderTag: '#O2',
+                        attackerClanTag: '#HOME',
+                        defenderClanTag: '#OPP-WMAC',
+                        attackerPosition: 2,
+                        defenderPosition: 2,
+                        stars: 2,
+                        destructionPercentage: 85,
+                        orderNum: 2,
+                        duration: 110,
+                    },
+                    // Home #H2 makes 1 attack
+                    {
+                        attackerTag: '#H2',
+                        defenderTag: '#O2',
+                        attackerClanTag: '#HOME',
+                        defenderClanTag: '#OPP-WMAC',
+                        attackerPosition: 10,
+                        defenderPosition: 2,
+                        stars: 1,
+                        destructionPercentage: 55,
+                        orderNum: 3,
+                        duration: 130,
+                    },
+                    // Opponent #O1 makes 2 attacks (MUST be excluded)
+                    {
+                        attackerTag: '#O1',
+                        defenderTag: '#H1',
+                        attackerClanTag: '#OPP-WMAC',
+                        defenderClanTag: '#HOME',
+                        attackerPosition: 1,
+                        defenderPosition: 2,
+                        stars: 3,
+                        destructionPercentage: 100,
+                        orderNum: 4,
+                        duration: 80,
+                    },
+                    {
+                        attackerTag: '#O1',
+                        defenderTag: '#H3',
+                        attackerClanTag: '#OPP-WMAC',
+                        defenderClanTag: '#HOME',
+                        attackerPosition: 1,
+                        defenderPosition: 2,
+                        stars: 2,
+                        destructionPercentage: 70,
+                        orderNum: 5,
+                        duration: 100,
+                    },
+                ],
+                {
+                    home: [
+                        {
+                            clanTag: '#HOME',
+                            playerTag: '#H2',
+                            playerName: 'Two',
+                            townhallLevel: 15,
+                            mapPosition: 10,
+                        },
+                        // Same mapPosition=2 as #H1 to verify player_tag ASC tie-breaker; 0 attacks
+                        {
+                            clanTag: '#HOME',
+                            playerTag: '#H3',
+                            playerName: 'ThreeZeroAttacks',
+                            townhallLevel: 14,
+                            mapPosition: 2,
+                        },
+                        {
+                            clanTag: '#HOME',
+                            playerTag: '#H1',
+                            playerName: 'One',
+                            townhallLevel: 16,
+                            mapPosition: 2,
+                        },
+                    ],
+                    opponent: [
+                        {
+                            clanTag: '#OPP-WMAC',
+                            playerTag: '#O1',
+                            playerName: 'OppOne',
+                            townhallLevel: 16,
+                            mapPosition: 1,
+                        },
+                        {
+                            clanTag: '#OPP-WMAC',
+                            playerTag: '#O2',
+                            playerName: 'OppTwo',
+                            townhallLevel: 15,
+                            mapPosition: 2,
+                        },
+                    ],
+                },
+            );
+
+            // Second war where #H3 attacks MUST NOT affect wmac-1 counts
+            repo.saveCompleteClanwarData(
+                makeWar({ warUID: 'wmac-2', state: 'inWar' }),
+                { home: makeHomeClan(), opponent: makeOpponentClan({ clanTag: '#OPP-WMAC2' }) },
+                [
+                    {
+                        attackerTag: '#H3',
+                        defenderTag: '#O9',
+                        attackerClanTag: '#HOME',
+                        defenderClanTag: '#OPP-WMAC2',
+                        attackerPosition: 1,
+                        defenderPosition: 1,
+                        stars: 3,
+                        destructionPercentage: 100,
+                        orderNum: 1,
+                        duration: 80,
+                    },
+                ],
+                {
+                    home: [
+                        {
+                            clanTag: '#HOME',
+                            playerTag: '#H3',
+                            playerName: 'ThreeZeroAttacks',
+                            townhallLevel: 14,
+                            mapPosition: 1,
+                        },
+                    ],
+                    opponent: [
+                        {
+                            clanTag: '#OPP-WMAC2',
+                            playerTag: '#O9',
+                            playerName: 'OppNine',
+                            townhallLevel: 14,
+                            mapPosition: 1,
+                        },
+                    ],
+                },
+            );
+
+            expect(repo.getWarMemberAttackCounts(ref)).toEqual([
+                { playerTag: '#H1', playerName: 'One', mapPosition: 2, attacksUsed: 2 },
+                {
+                    playerTag: '#H3',
+                    playerName: 'ThreeZeroAttacks',
+                    mapPosition: 2,
+                    attacksUsed: 0,
+                },
+                { playerTag: '#H2', playerName: 'Two', mapPosition: 10, attacksUsed: 1 },
+            ]);
+
+            // Empty home roster returns []
+            const emptyRef = repo.saveCompleteClanwarData(
+                makeWar({ warUID: 'wmac-empty', state: 'preparation' }),
+                { home: makeHomeClan(), opponent: makeOpponentClan({ clanTag: '#OPP-EMPTY' }) },
+                [],
+                { home: [], opponent: [] },
+            );
+            expect(repo.getWarMemberAttackCounts(emptyRef)).toEqual([]);
+        });
+
+        it('characterizes cwl > regular priority and is_complete/state monotonicity on war_uid conflict', () => {
+            const { db, repo } = setup();
+            const leagueRepo = new ClanwarsLeagueRepo(db);
+            const seasonId = leagueRepo.saveCWLSeason({ clanTag: '#HOME', seasonId: '2026-12' });
+
+            const readWarRow = (warId: number) =>
+                db.connection
+                    .prepare<
+                        [number],
+                        {
+                            state: string;
+                            war_type: string;
+                            team_size: number;
+                            attacks_per_member: number;
+                            preparation_start_time: number;
+                            start_time: number;
+                            end_time: number;
+                            season_id: number | null;
+                            round_number: number | null;
+                            is_complete: number;
+                            last_observed_at: number;
+                        }
+                    >(
+                        `SELECT state, war_type, team_size, attacks_per_member,
+                                preparation_start_time, start_time, end_time,
+                                season_id, round_number, is_complete, last_observed_at
+                         FROM wars WHERE war_id = ?;`,
+                    )
+                    .get(warId);
+
+            // 1) regular (inWar, is_complete=0) -> cwl (warEnded, is_complete=1) upgrades war_type & locks completion
+            const cwlWarId = repo.saveClanwar(
+                makeWar({
+                    warUID: 'mono-cwl-1',
+                    state: 'inWar',
+                    warType: WarTypes.Regular,
+                    teamSize: 10,
+                    attacksPerMember: 2,
+                    preparationStartTime: 10_000,
+                    startTime: 11_000,
+                    endTime: 12_000,
+                }),
+                1_000,
+            );
+            expect(readWarRow(cwlWarId)).toMatchObject({
+                state: 'inWar',
+                war_type: WarTypes.Regular,
+                is_complete: 0,
+                last_observed_at: 1_000,
+            });
+
+            repo.saveClanwar(
+                makeWar({
+                    warUID: 'mono-cwl-1',
+                    state: 'warEnded',
+                    warType: WarTypes.CWL,
+                    teamSize: 15,
+                    attacksPerMember: 1,
+                    preparationStartTime: 10_100,
+                    startTime: 11_100,
+                    endTime: 12_100,
+                    seasonId,
+                    roundNumber: 4,
+                }),
+                2_000,
+            );
+            expect(readWarRow(cwlWarId)).toEqual({
+                state: 'warEnded',
+                war_type: WarTypes.CWL,
+                team_size: 15,
+                attacks_per_member: 1,
+                preparation_start_time: 10_100,
+                start_time: 11_100,
+                end_time: 12_100,
+                season_id: seasonId,
+                round_number: 4,
+                is_complete: 1,
+                last_observed_at: 2_000,
+            });
+
+            // 2) Subsequent regular save (inWar) CANNOT downgrade war_type, state, is_complete, dimensions, or CWL metadata
+            repo.saveClanwar(
+                makeWar({
+                    warUID: 'mono-cwl-1',
+                    state: 'inWar',
+                    warType: WarTypes.Regular,
+                    teamSize: 30,
+                    attacksPerMember: 2,
+                    preparationStartTime: 99_000,
+                    startTime: 99_100,
+                    endTime: 99_200,
+                    seasonId: null,
+                    roundNumber: null,
+                }),
+                3_000,
+            );
+            expect(readWarRow(cwlWarId)).toEqual({
+                state: 'warEnded',
+                war_type: WarTypes.CWL,
+                team_size: 15,
+                attacks_per_member: 1,
+                preparation_start_time: 10_100,
+                start_time: 11_100,
+                end_time: 12_100,
+                season_id: seasonId,
+                round_number: 4,
+                is_complete: 1,
+                last_observed_at: 3_000,
+            });
+
+            // 3) Subsequent CWL save with state='preparation' and null season/round keeps warEnded, is_complete=1, and prior season/round
+            repo.saveClanwar(
+                makeWar({
+                    warUID: 'mono-cwl-1',
+                    state: 'preparation',
+                    warType: WarTypes.CWL,
+                    teamSize: 15,
+                    attacksPerMember: 1,
+                    preparationStartTime: 10_100,
+                    startTime: 11_100,
+                    endTime: 12_100,
+                    seasonId: null,
+                    roundNumber: null,
+                }),
+                4_000,
+            );
+            expect(readWarRow(cwlWarId)).toMatchObject({
+                state: 'warEnded',
+                war_type: WarTypes.CWL,
+                season_id: seasonId,
+                round_number: 4,
+                is_complete: 1,
+                last_observed_at: 4_000,
+            });
+
+            // 4) Non-CWL conflict: regular (warEnded) -> friendly (inWar) updates war_type to friendly while keeping is_complete=1 & state='warEnded'
+            const nonCwlId = repo.saveClanwar(
+                makeWar({
+                    warUID: 'mono-noncwl-1',
+                    state: 'warEnded',
+                    warType: WarTypes.Regular,
+                }),
+                1_000,
+            );
+            repo.saveClanwar(
+                makeWar({
+                    warUID: 'mono-noncwl-1',
+                    state: 'inWar',
+                    warType: WarTypes.Friendly,
+                }),
+                2_000,
+            );
+            expect(readWarRow(nonCwlId)).toMatchObject({
+                state: 'warEnded',
+                war_type: WarTypes.Friendly,
+                is_complete: 1,
+                last_observed_at: 2_000,
+            });
+        });
+
+        it('characterizes empty replaceClanwarMembers preserving both rosters and single-side replacement isolation', () => {
+            const { db, repo } = setup();
+
+            const homeMembers: ClanwarMember[] = [
+                {
+                    clanTag: '#HOME',
+                    playerTag: '#H1',
+                    playerName: 'Home1',
+                    townhallLevel: 16,
+                    mapPosition: 1,
+                },
+                {
+                    clanTag: '#HOME',
+                    playerTag: '#H2',
+                    playerName: 'Home2',
+                    townhallLevel: 15,
+                    mapPosition: 2,
+                },
+            ];
+            const oppMembers: ClanwarMember[] = [
+                {
+                    clanTag: '#OPP-R',
+                    playerTag: '#O1',
+                    playerName: 'Opp1',
+                    townhallLevel: 16,
+                    mapPosition: 1,
+                },
+                {
+                    clanTag: '#OPP-R',
+                    playerTag: '#O2',
+                    playerName: 'Opp2',
+                    townhallLevel: 15,
+                    mapPosition: 2,
+                },
+            ];
+
+            const ref = repo.saveCompleteClanwarData(
+                makeWar({ warUID: 'replace-empty-1', state: 'inWar' }),
+                { home: makeHomeClan(), opponent: makeOpponentClan({ clanTag: '#OPP-R' }) },
+                [],
+                { home: homeMembers, opponent: oppMembers },
+            );
+            expect(rowCount(db, 'war_members')).toBe(4);
+
+            // Direct empty replaceClanwarMembers is a complete no-op for both sides
+            repo.replaceClanwarMembers(ref, []);
+            expect(rowCount(db, 'war_members')).toBe(4);
+            expect(repo.getHomeMemberTags(ref).sort()).toEqual(['#H1', '#H2']);
+
+            // saveCompleteClanwarData with empty rosters on re-save preserves existing members
+            repo.saveCompleteClanwarData(
+                makeWar({ warUID: 'replace-empty-1', state: 'warEnded' }),
+                { home: makeHomeClan(), opponent: makeOpponentClan({ clanTag: '#OPP-R' }) },
+                [],
+                { home: [], opponent: [] },
+            );
+            expect(rowCount(db, 'war_members')).toBe(4);
+
+            // Non-empty replace for home replaces ONLY home side, leaving opponent intact
+            repo.replaceClanwarMembers(ref, [
+                {
+                    clanTag: '#HOME',
+                    playerTag: '#H9',
+                    playerName: 'HomeReplacement',
+                    townhallLevel: 17,
+                    mapPosition: 1,
+                },
+            ]);
+            expect(repo.getHomeMemberTags(ref)).toEqual(['#H9']);
+            const oppTags = db.connection
+                .prepare<[number, number], { player_tag: string }>(
+                    'SELECT player_tag FROM war_members WHERE war_id = ? AND war_clan_id = ? ORDER BY player_tag;',
+                )
+                .all(ref.warId, ref.opponentClanId)
+                .map((r) => r.player_tag);
+            expect(oppTags).toEqual(['#O1', '#O2']);
+        });
+
+        it('characterizes map_position normalization with gaps across best attacks, mirror detection, discipline stats, vs raw attack counts', () => {
+            const { repo } = setup();
+
+            // Asymmetric gaps: home [3, 10, 25] -> [1, 2, 3]; opponent [2, 7, 40] -> [1, 2, 3]
+            const ref = repo.saveCompleteClanwarData(
+                makeWar({ warUID: 'gaps-1', state: 'warEnded', teamSize: 3, attacksPerMember: 2 }),
+                { home: makeHomeClan(), opponent: makeOpponentClan({ clanTag: '#OPP-GAPS' }) },
+                [
+                    // #H1 (raw 3 -> norm 1) first attack on #O1 (raw 2 -> norm 1): mirror despite raw 3 !== 2
+                    {
+                        attackerTag: '#H1',
+                        defenderTag: '#O1',
+                        attackerClanTag: '#HOME',
+                        defenderClanTag: '#OPP-GAPS',
+                        attackerPosition: 3,
+                        defenderPosition: 2,
+                        stars: 3,
+                        destructionPercentage: 100,
+                        orderNum: 1,
+                        duration: 90,
+                    },
+                    // #H2 (raw 10 -> norm 2) first attack on #O3 (raw 40 -> norm 3): NOT mirror
+                    {
+                        attackerTag: '#H2',
+                        defenderTag: '#O3',
+                        attackerClanTag: '#HOME',
+                        defenderClanTag: '#OPP-GAPS',
+                        attackerPosition: 10,
+                        defenderPosition: 40,
+                        stars: 2,
+                        destructionPercentage: 88,
+                        orderNum: 2,
+                        duration: 120,
+                    },
+                    // #H2 (raw 10 -> norm 2) second attack on #O2 (raw 7 -> norm 2): does not clear first-attack violation
+                    {
+                        attackerTag: '#H2',
+                        defenderTag: '#O2',
+                        attackerClanTag: '#HOME',
+                        defenderClanTag: '#OPP-GAPS',
+                        attackerPosition: 10,
+                        defenderPosition: 7,
+                        stars: 3,
+                        destructionPercentage: 95,
+                        orderNum: 3,
+                        duration: 115,
+                    },
+                ],
+                {
+                    home: [
+                        {
+                            clanTag: '#HOME',
+                            playerTag: '#H3',
+                            playerName: 'Hero3',
+                            townhallLevel: 14,
+                            mapPosition: 25,
+                        },
+                        {
+                            clanTag: '#HOME',
+                            playerTag: '#H1',
+                            playerName: 'Hero1',
+                            townhallLevel: 16,
+                            mapPosition: 3,
+                        },
+                        {
+                            clanTag: '#HOME',
+                            playerTag: '#H2',
+                            playerName: 'Hero2',
+                            townhallLevel: 15,
+                            mapPosition: 10,
+                        },
+                    ],
+                    opponent: [
+                        {
+                            clanTag: '#OPP-GAPS',
+                            playerTag: '#O3',
+                            playerName: 'Opp3',
+                            townhallLevel: 14,
+                            mapPosition: 40,
+                        },
+                        {
+                            clanTag: '#OPP-GAPS',
+                            playerTag: '#O1',
+                            playerName: 'Opp1',
+                            townhallLevel: 16,
+                            mapPosition: 2,
+                        },
+                        {
+                            clanTag: '#OPP-GAPS',
+                            playerTag: '#O2',
+                            playerName: 'Opp2',
+                            townhallLevel: 15,
+                            mapPosition: 7,
+                        },
+                    ],
+                },
+            );
+
+            // Mirror detection uses normalized positions (1 vs 1 is mirror; 2 vs 3 is violation)
+            expect(repo.getPlayersWithFirstAttackNotOnMirror(ref)).toEqual([
+                {
+                    attackerTag: '#H2',
+                    attackerName: 'Hero2',
+                    attackerPosition: 2,
+                    defenderPosition: 3,
+                },
+            ]);
+            expect(repo.getClanwarDisciplineStats(ref)).toEqual({
+                playersWithoutAttacks: 1,
+                playersWithOneAttack: 1,
+                firstAttacksNotOnMirror: 1,
+            });
+            // Best attacks also report normalized positions rather than raw gapped positions
+            expect(repo.getBestAttacks(ref)).toEqual([
+                {
+                    attackerTag: '#H1',
+                    attackerName: 'Hero1',
+                    stars: 3,
+                    destructionPercentage: 100,
+                    attackerPosition: 1,
+                    defenderPosition: 1,
+                },
+                {
+                    attackerTag: '#H2',
+                    attackerName: 'Hero2',
+                    stars: 3,
+                    destructionPercentage: 95,
+                    attackerPosition: 2,
+                    defenderPosition: 2,
+                },
+                {
+                    attackerTag: '#H2',
+                    attackerName: 'Hero2',
+                    stars: 2,
+                    destructionPercentage: 88,
+                    attackerPosition: 2,
+                    defenderPosition: 3,
+                },
+            ]);
+            // By contrast, getWarMemberAttackCounts returns raw map_position from war_members
+            expect(repo.getWarMemberAttackCounts(ref)).toEqual([
+                { playerTag: '#H1', playerName: 'Hero1', mapPosition: 3, attacksUsed: 1 },
+                { playerTag: '#H2', playerName: 'Hero2', mapPosition: 10, attacksUsed: 2 },
+                { playerTag: '#H3', playerName: 'Hero3', mapPosition: 25, attacksUsed: 0 },
+            ]);
+        });
+
+        it('characterizes countSkippedIncompleteClanwars and getClanwarAnalyticsWindowBounds exact boundary semantics', () => {
+            const { db, repo } = setup();
+            const leagueRepo = new ClanwarsLeagueRepo(db);
+            const seasonId = leagueRepo.saveCWLSeason({ clanTag: '#HOME', seasonId: '2026-12' });
+
+            const saveWar = (
+                uid: string,
+                prep: number,
+                end: number,
+                state: string,
+                overrides: Partial<Clanwar> = {},
+            ) =>
+                repo.saveCompleteClanwarData(
+                    makeWar({
+                        warUID: uid,
+                        state,
+                        warType: WarTypes.Regular,
+                        preparationStartTime: prep,
+                        startTime: prep + 100,
+                        endTime: end,
+                        ...overrides,
+                    }),
+                    {
+                        home: makeHomeClan({ clanTag: overrides.clanTag ?? '#HOME' }),
+                        opponent: makeOpponentClan({ clanTag: `#OPP-${uid}` }),
+                    },
+                    [],
+                    { home: [], opponent: [] },
+                );
+
+            // Two complete previous regular wars: prep 2_000 and 4_000
+            saveWar('wb-c1', 2_000, 2_500, 'warEnded');
+            saveWar('wb-c2', 4_000, 4_500, 'warEnded');
+
+            // 1) Incomplete war strictly older than oldest included complete war (1_999 < 2_000)
+            saveWar('wb-inc-before-window', 1_999, 2_200, 'inWar');
+            // 2) Incomplete war at exact inclusive lower boundary (2_000 === oldest included)
+            saveWar('wb-inc-at-lower-bound', 2_000, 2_600, 'inWar');
+            // 3) Incomplete war with state='warEnded' but is_complete=0 inside window
+            const incEndedRef = saveWar('wb-inc-ended-flag0', 3_000, 3_500, 'warEnded');
+            db.connection
+                .prepare('UPDATE wars SET is_complete = 0 WHERE war_id = ?;')
+                .run(incEndedRef.warId);
+            // 4) Incomplete war with end_time === current.end_time (5_500)
+            saveWar('wb-inc-end-eq', 3_200, 5_500, 'inWar');
+            // 5) Incomplete war with end_time === current.end_time + 1 (5_501)
+            saveWar('wb-inc-end-gt', 3_300, 5_501, 'inWar');
+            // 6) Incomplete war at exact upper prep boundary (5_000 === current.prep) -> excluded (<)
+            saveWar('wb-inc-at-upper-bound', 5_000, 5_200, 'inWar');
+            // 7) Incomplete CWL war inside window -> excluded
+            saveWar('wb-inc-cwl', 3_500, 4_000, 'inWar', {
+                warType: WarTypes.CWL,
+                seasonId,
+                roundNumber: 1,
+            });
+            // 8) Incomplete regular war for #OTHER clan inside window -> excluded
+            saveWar('wb-inc-other', 3_500, 4_000, 'inWar', { clanTag: '#OTHER' });
+
+            const current = saveWar('wb-current', 5_000, 5_500, 'warEnded');
+            const cwlCurrent = saveWar('wb-current-cwl', 5_000, 5_500, 'warEnded', {
+                warType: WarTypes.CWL,
+                seasonId,
+                roundNumber: 2,
+            });
+
+            // limit <= 0 and non-regular / missing currentWar
+            expect(repo.countSkippedIncompleteClanwars(current, 0)).toBe(0);
+            expect(repo.countSkippedIncompleteClanwars(current, -2)).toBe(0);
+            expect(repo.getClanwarAnalyticsWindowBounds(current, 0)).toBeNull();
+            expect(repo.getClanwarAnalyticsWindowBounds(current, -2)).toBeNull();
+            expect(repo.countSkippedIncompleteClanwars(cwlCurrent, 2)).toBe(0);
+            expect(repo.getClanwarAnalyticsWindowBounds(cwlCurrent, 2)).toBeNull();
+            expect(repo.countSkippedIncompleteClanwars({ ...current, warId: 999_999 }, 2)).toBe(0);
+            expect(
+                repo.getClanwarAnalyticsWindowBounds({ ...current, warId: 999_999 }, 2),
+            ).toBeNull();
+
+            // Full window (limit = 2 => oldest complete prep = 2_000):
+            // Default cutoff uses cw.end_time (5_500): counts wb-inc-at-lower-bound + wb-inc-ended-flag0 + wb-inc-end-eq = 3
+            expect(repo.countSkippedIncompleteClanwars(current, 2)).toBe(3);
+            // Explicit nowEpochSeconds = 5_499 excludes wb-inc-end-eq (end_time 5_500 > 5_499) -> 2
+            expect(repo.countSkippedIncompleteClanwars(current, 2, 5_499)).toBe(2);
+            // Explicit nowEpochSeconds = 5_500 includes wb-inc-end-eq -> 3
+            expect(repo.countSkippedIncompleteClanwars(current, 2, 5_500)).toBe(3);
+            // Explicit nowEpochSeconds = 5_501 also includes wb-inc-end-gt -> 4
+            expect(repo.countSkippedIncompleteClanwars(current, 2, 5_501)).toBe(4);
+            expect(repo.getClanwarAnalyticsWindowBounds(current, 2)).toEqual({
+                periodStart: 2_000,
+                periodEnd: 5_500,
+            });
+
+            // Underfilled window (limit = 3, only 2 complete wars): window opens to 0 and also includes wb-inc-before-window
+            expect(repo.countSkippedIncompleteClanwars(current, 3)).toBe(4);
+            expect(repo.getClanwarAnalyticsWindowBounds(current, 3)).toEqual({
+                periodStart: 0,
+                periodEnd: 5_500,
+            });
+
+            // Special fallback: when current war has end_time === 0 and nowEpochSeconds is omitted, ELSE 1 includes future end_time
+            const zeroEndCurrent = saveWar('wb-current-zero-end', 5_000, 0, 'warEnded');
+            expect(repo.countSkippedIncompleteClanwars(zeroEndCurrent, 2)).toBe(4);
+            expect(repo.getClanwarAnalyticsWindowBounds(zeroEndCurrent, 2)).toEqual({
+                periodStart: 2_000,
+                periodEnd: 0,
+            });
+        });
     });
 });

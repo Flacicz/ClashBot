@@ -789,16 +789,22 @@ describe('ClanManager', () => {
         expect(ctx.getOutages()).toHaveLength(0);
     });
 
-    it('logs unexpected non-abort exceptions from a service and continues processing remaining services', async () => {
+    it('retries unexpected non-abort exceptions from a service, opens sync_outages after max attempts, and continues processing remaining services', async () => {
         const ctx = createTestContext();
         ctx.seedTrackedClan('#CLAN1', { managementChatId: 2001 });
+        ctx.seedTrackedClan('#CLAN2', { managementChatId: 2001 });
 
         const clock = new FakeClock(80_000);
-        const { logger, error } = createMockLogger();
+        const { logger, warn, error } = createMockLogger();
         const completed: string[] = [];
+        let throwingAttempts = 0;
 
-        const throwingService = new CallbackSyncService('ClanInfoService', () => {
-            throw new Error('unexpected crash');
+        const throwingService = new CallbackSyncService('ClanInfoService', (tag) => {
+            if (tag === '#CLAN1') {
+                throwingAttempts += 1;
+                throw new Error('unexpected crash with Bearer secret-token-123');
+            }
+            return createSyncSuccess('ClanInfoService', tag);
         });
         const healthyService = new CallbackSyncService('ClanwarService', (tag) => {
             completed.push(tag);
@@ -817,11 +823,338 @@ describe('ClanManager', () => {
         const controller = new AbortController();
         const runPromise = manager.syncAll(controller.signal);
 
-        await waitForCondition(() => completed.length === 1 && clock.pendingSleepCount() === 1);
+        // Attempt 1 throws -> waits 2s
+        await waitForCondition(() => throwingAttempts === 1 && clock.pendingSleepCount() === 1);
+        clock.advance(DEFAULT_SYNC_RETRY_DELAY_MS);
+        // Attempt 2 throws -> waits 2s
+        await waitForCondition(() => throwingAttempts === 2 && clock.pendingSleepCount() === 1);
+        clock.advance(DEFAULT_SYNC_RETRY_DELAY_MS);
+        // Attempt 3 throws -> records outage and continues to healthyService and #CLAN2
+        await waitForCondition(() => completed.length === 2 && clock.pendingSleepCount() === 1);
 
+        expect(throwingAttempts).toBe(3);
+        expect(warn).toHaveBeenCalled();
         expect(error).toHaveBeenCalledTimes(1);
-        expect(completed).toEqual(['#CLAN1']);
+        expect(completed).toEqual(['#CLAN1', '#CLAN2']);
+
+        const outages = ctx.getOutages();
+        expect(outages).toHaveLength(1);
+        expect(outages[0]).toMatchObject({
+            clan_tag: '#CLAN1',
+            service_name: 'ClanInfoService',
+            failure_count: 1,
+            recovered_at: null,
+        });
+
+        const events = ctx.getDomainEvents();
+        expect(events).toHaveLength(1);
+        expect(events[0]?.event_type).toBe(APPLICATION_EVENT_TYPES.syncFailure);
+        expect(events[0]?.event_payload).toContain('Bearer [Redacted]');
+        expect(events[0]?.event_payload).not.toContain('secret-token-123');
+
+        // Repeated cycle with unexpected exception increments failure_count on the same outage without duplicate SyncFailureEvent
+        clock.advance(DEFAULT_SYNC_CYCLE_INTERVAL_MS);
+        await waitForCondition(() => throwingAttempts === 4 && clock.pendingSleepCount() === 1);
+        clock.advance(DEFAULT_SYNC_RETRY_DELAY_MS);
+        await waitForCondition(() => throwingAttempts === 5 && clock.pendingSleepCount() === 1);
+        clock.advance(DEFAULT_SYNC_RETRY_DELAY_MS);
+        await waitForCondition(() => completed.length === 4 && clock.pendingSleepCount() === 1);
+
+        expect(ctx.getOutages()).toHaveLength(1);
+        expect(ctx.getOutages()[0]?.failure_count).toBe(2);
+        expect(ctx.getDomainEvents()).toHaveLength(1);
+
+        controller.abort();
+        await runPromise;
+    });
+
+    it('recovers without opening outage when an unexpected non-abort exception succeeds on retry, and does not retry AbortError', async () => {
+        const ctx = createTestContext();
+        ctx.seedTrackedClan('#CLAN1', { managementChatId: 2001 });
+
+        const clock = new FakeClock(85_000);
+        const { logger } = createMockLogger();
+        let flakyAttempts = 0;
+
+        const flakyService = new CallbackSyncService('ClanInfoService', (tag) => {
+            flakyAttempts += 1;
+            if (flakyAttempts === 1) {
+                throw new Error('transient unexpected throw');
+            }
+            return createSyncSuccess('ClanInfoService', tag);
+        });
+
+        const manager = new ClanManager(
+            [flakyService],
+            ctx.clansRepo,
+            ctx.syncOutageRepo,
+            ctx.transactionManager,
+            ctx.recorder,
+            { clock, logger },
+        );
+
+        const controller = new AbortController();
+        const runPromise = manager.syncAll(controller.signal);
+
+        await waitForCondition(() => flakyAttempts === 1 && clock.pendingSleepCount() === 1);
+        clock.advance(DEFAULT_SYNC_RETRY_DELAY_MS);
+        await waitForCondition(() => flakyAttempts === 2 && clock.pendingSleepCount() === 1);
+
         expect(ctx.getOutages()).toHaveLength(0);
+        expect(ctx.getDomainEvents()).toHaveLength(0);
+
+        controller.abort();
+        await runPromise;
+
+        // AbortError thrown by service stops sync immediately without retrying or recording an outage
+        let abortServiceCalls = 0;
+        const abortService = new CallbackSyncService('ClanInfoService', () => {
+            abortServiceCalls += 1;
+            throw new AbortError('shutdown abort');
+        });
+        const abortManager = new ClanManager(
+            [abortService],
+            ctx.clansRepo,
+            ctx.syncOutageRepo,
+            ctx.transactionManager,
+            ctx.recorder,
+            { clock, logger },
+        );
+
+        await abortManager.syncAll();
+        expect(abortServiceCalls).toBe(1);
+        expect(ctx.getOutages()).toHaveLength(0);
+        expect(ctx.getDomainEvents()).toHaveLength(0);
+    });
+
+    it('logs outage failure and recovery persistence errors separately without crashing synchronization of other services or clans', async () => {
+        const ctx = createTestContext();
+        ctx.seedTrackedClan('#CLAN1', { managementChatId: 2001 });
+        ctx.seedTrackedClan('#CLAN2', { managementChatId: 2001 });
+
+        // Pre-open an outage for #CLAN1 RaidService to test handleSyncRecovery failure
+        ctx.syncOutageRepo.recordFailure('#CLAN1', 'RaidService');
+
+        const clock = new FakeClock(88_000);
+        const { logger, error } = createMockLogger();
+
+        let failRecordFailure = true;
+        let failMarkRecovered = true;
+        const flakyOutageRepo = {
+            recordFailure: (clanTag: string, serviceName: string) => {
+                if (failRecordFailure && clanTag === '#CLAN1') {
+                    throw new DatabaseError('simulated outage write failure', {
+                        sqliteCode: 'SQLITE_IOERR',
+                    });
+                }
+                return ctx.syncOutageRepo.recordFailure(clanTag, serviceName);
+            },
+            getOpenOutageId: (clanTag: string, serviceName: string) =>
+                ctx.syncOutageRepo.getOpenOutageId(clanTag, serviceName),
+            markRecovered: (outageId: number) => {
+                if (failMarkRecovered) {
+                    throw new DatabaseError('simulated recovery write failure', {
+                        sqliteCode: 'SQLITE_IOERR',
+                    });
+                }
+                return ctx.syncOutageRepo.markRecovered(outageId);
+            },
+            deleteRecoveredBefore: (cutoff: number) =>
+                ctx.syncOutageRepo.deleteRecoveredBefore(cutoff),
+        } as unknown as SyncOutageRepo;
+
+        const clanInfoCalls: string[] = [];
+        const raidCalls: string[] = [];
+        const clanInfoService = new CallbackSyncService('ClanInfoService', (tag) => {
+            clanInfoCalls.push(tag);
+            return tag === '#CLAN1'
+                ? createSyncError('ClanInfoService', tag, 'api 503')
+                : createSyncSuccess('ClanInfoService', tag);
+        });
+        const raidService = new CallbackSyncService('RaidService', (tag) => {
+            raidCalls.push(tag);
+            return createSyncSuccess('RaidService', tag);
+        });
+
+        const manager = new ClanManager(
+            [clanInfoService, raidService],
+            ctx.clansRepo,
+            flakyOutageRepo,
+            ctx.transactionManager,
+            ctx.recorder,
+            {
+                clock,
+                logger,
+                retryPolicy: new RetryPolicy({ maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0 }),
+            },
+        );
+
+        const controller = new AbortController();
+        const runPromise = manager.syncAll(controller.signal);
+
+        // Both clans and both services complete despite both handleSyncFailure and handleSyncRecovery throwing
+        await waitForCondition(
+            () =>
+                clanInfoCalls.length === 2 &&
+                raidCalls.length === 2 &&
+                clock.pendingSleepCount() === 1,
+        );
+
+        expect(clanInfoCalls).toEqual(['#CLAN1', '#CLAN2']);
+        expect(raidCalls).toEqual(['#CLAN1', '#CLAN2']);
+        expect(error).toHaveBeenCalledWith(
+            expect.objectContaining({ service: 'ClanInfoService', clanTag: '#CLAN1' }),
+            '[ClanManager] Failed to record sync failure outage',
+        );
+        expect(error).toHaveBeenCalledWith(
+            expect.objectContaining({ service: 'RaidService', clanTag: '#CLAN1' }),
+            '[ClanManager] Failed to record sync outage recovery',
+        );
+        // Open RaidService outage is still open because markRecovered failed
+        expect(ctx.syncOutageRepo.getOpenOutageId('#CLAN1', 'RaidService')).not.toBeNull();
+
+        // Next cycle: DB writes succeed -> RaidService outage closes and ClanInfoService outage opens
+        failRecordFailure = false;
+        failMarkRecovered = false;
+        clock.advance(DEFAULT_SYNC_CYCLE_INTERVAL_MS);
+        await waitForCondition(
+            () =>
+                clanInfoCalls.length === 4 &&
+                raidCalls.length === 4 &&
+                clock.pendingSleepCount() === 1,
+        );
+
+        expect(ctx.syncOutageRepo.getOpenOutageId('#CLAN1', 'RaidService')).toBeNull();
+        expect(ctx.syncOutageRepo.getOpenOutageId('#CLAN1', 'ClanInfoService')).not.toBeNull();
+
+        controller.abort();
+        await runPromise;
+    });
+
+    it('skips opening sync_outages and SyncFailureEvent when clan tracking is disabled mid-flight (/unlink race), and resumes after re-link', async () => {
+        const ctx = createTestContext();
+        ctx.seedTrackedClan('#CLAN1', { managementChatId: 2001 });
+
+        const clock = new FakeClock(89_000);
+        const { logger, info } = createMockLogger();
+
+        let shouldUnlinkInFlight = true;
+        const failingService1 = new CallbackSyncService('ClanInfoService', (tag) => {
+            if (shouldUnlinkInFlight) {
+                // Simulate /unlink disabling clan tracking while sync is in flight
+                ctx.clansRepo.disableTracking(tag);
+                shouldUnlinkInFlight = false;
+            }
+            return createSyncError('ClanInfoService', tag, 'upstream 503');
+        });
+        const failingService2 = new CallbackSyncService('ClanwarService', (tag) =>
+            createSyncError('ClanwarService', tag, 'upstream 503'),
+        );
+
+        const manager = new ClanManager(
+            [failingService1, failingService2],
+            ctx.clansRepo,
+            ctx.syncOutageRepo,
+            ctx.transactionManager,
+            ctx.recorder,
+            {
+                clock,
+                logger,
+                retryPolicy: new RetryPolicy({ maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0 }),
+            },
+        );
+
+        const controller = new AbortController();
+        const runPromise = manager.syncAll(controller.signal);
+
+        await waitForCondition(() => clock.pendingSleepCount() === 1);
+
+        // Neither service opened an outage or recorded SyncFailureEvent for the unlinked clan
+        expect(ctx.getOutages()).toHaveLength(0);
+        expect(ctx.getDomainEvents()).toHaveLength(0);
+        expect(info).toHaveBeenCalledWith(
+            { service: 'ClanInfoService', clanTag: '#CLAN1' },
+            '[ClanManager] Skipping sync outage recording because clan tracking is disabled',
+        );
+        expect(info).toHaveBeenCalledWith(
+            { service: 'ClanwarService', clanTag: '#CLAN1' },
+            '[ClanManager] Skipping sync outage recording because clan tracking is disabled',
+        );
+
+        // Re-link the clan and advance to the next cycle -> subsequent failure MUST open outages normally
+        ctx.clansRepo.enableTracking('#CLAN1');
+        clock.advance(DEFAULT_SYNC_CYCLE_INTERVAL_MS);
+        await waitForCondition(
+            () => ctx.getOutages().length === 2 && clock.pendingSleepCount() === 1,
+        );
+
+        expect(ctx.getOutages().map((o) => o.service_name)).toEqual([
+            'ClanInfoService',
+            'ClanwarService',
+        ]);
+        expect(ctx.getDomainEvents()).toHaveLength(2);
+        expect(
+            ctx
+                .getDomainEvents()
+                .every((e) => e.event_type === APPLICATION_EVENT_TYPES.syncFailure),
+        ).toBe(true);
+
+        controller.abort();
+        await runPromise;
+    });
+
+    it('checks isClanTracked inside the SQLite transaction before recording sync_outages', async () => {
+        const ctx = createTestContext();
+        ctx.seedTrackedClan('#CLAN1', { managementChatId: 2001 });
+
+        const clock = new FakeClock(89_500);
+        const callOrder: string[] = [];
+        const txManager = {
+            retryInTransaction: <T>(fn: () => T): T => {
+                callOrder.push('tx:begin');
+                try {
+                    return fn();
+                } finally {
+                    callOrder.push('tx:end');
+                }
+            },
+        } as unknown as TransactionManager;
+
+        let tracked = true;
+        const customReader: TrackedClansReader = {
+            getTrackedClans: () => (tracked ? ['#CLAN1'] : []),
+            isClanTracked: (clanTag: string) => {
+                callOrder.push(`isClanTracked:${clanTag}`);
+                return tracked;
+            },
+        };
+
+        const failingService = new CallbackSyncService('ClanInfoService', (tag) => {
+            tracked = false;
+            return createSyncError('ClanInfoService', tag, 'timeout');
+        });
+
+        const manager = new ClanManager(
+            [failingService],
+            customReader,
+            ctx.syncOutageRepo,
+            txManager,
+            ctx.recorder,
+            {
+                clock,
+                retryPolicy: new RetryPolicy({ maxAttempts: 1, initialDelayMs: 0, maxDelayMs: 0 }),
+            },
+        );
+
+        const controller = new AbortController();
+        const runPromise = manager.syncAll(controller.signal);
+
+        await waitForCondition(() => clock.pendingSleepCount() === 1);
+
+        // First transaction is handleSyncFailure checking isClanTracked inside the transaction
+        expect(callOrder.slice(0, 3)).toEqual(['tx:begin', 'isClanTracked:#CLAN1', 'tx:end']);
+        expect(ctx.getOutages()).toHaveLength(0);
+        expect(ctx.getDomainEvents()).toHaveLength(0);
 
         controller.abort();
         await runPromise;

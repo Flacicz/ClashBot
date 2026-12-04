@@ -1,5 +1,5 @@
 import { SystemClock, type Clock } from '../common/clock.js';
-import { type Logger } from '../logging/logger.js';
+import { describeError, type Logger } from '../logging/logger.js';
 
 export const DEFAULT_SHUTDOWN_BUDGET_MS = 15_000;
 
@@ -53,10 +53,6 @@ function trackRun(
     return tracked;
 }
 const SIGNALS = ['SIGINT', 'SIGTERM'] as const;
-
-function describeError(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
-}
 
 /**
  * Единый `AbortSignal` приложения, учёт фоновых циклов и остановка в общем бюджете (ADR-0002).

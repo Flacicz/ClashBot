@@ -596,7 +596,7 @@ describe('RaidService', () => {
         );
     });
 
-    it('persists raid member names for guests, updates outdated names, renders guest name in raids_ended report, and preserves known names on empty API names', async () => {
+    it('persists raid member names for guests and placeholders, preserves known member names from ClanInfoService, and renders guest names in raids_ended', async () => {
         const {
             db,
             clock,
@@ -609,8 +609,10 @@ describe('RaidService', () => {
         } = setup(10_000);
 
         clansRepo.insertMinimalClan(CLAN_TAG);
-        // Existing clan member with outdated nickname
-        clansRepo.savePlayers([{ tag: '#MEMBER', name: 'Old Member Name', clanTag: CLAN_TAG }]);
+        // Existing clan member with authoritative nickname from ClanInfoService
+        clansRepo.savePlayers([
+            { tag: '#MEMBER', name: 'Current ClanInfo Name', clanTag: CLAN_TAG },
+        ]);
         // Legacy guest previously inserted as Unknown Player
         clansRepo.insertMinimal('#LEGACY_GUEST');
 
@@ -632,7 +634,7 @@ describe('RaidService', () => {
                 },
                 {
                     playerTag: '#MEMBER',
-                    playerName: 'Updated Member',
+                    playerName: 'Stale Raid Member Name',
                     attacksCount: 6,
                     bonusAttack: 1,
                     totalLoot: 25_000,
@@ -655,14 +657,14 @@ describe('RaidService', () => {
         }
 
         // Verify players table: guest gets API name, legacy guest loses Unknown Player,
-        // existing member gets updated name while preserving clan_tag
+        // existing member keeps authoritative ClanInfoService name and clan_tag
         const playersAfterFirst = db.connection
             .prepare('SELECT tag, name, clan_tag FROM players ORDER BY tag ASC')
             .all() as { tag: string; name: string; clan_tag: string | null }[];
         expect(playersAfterFirst).toEqual([
             { tag: '#GUEST', name: 'Guest Hero', clan_tag: null },
             { tag: '#LEGACY_GUEST', name: 'Resolved Guest', clan_tag: null },
-            { tag: '#MEMBER', name: 'Updated Member', clan_tag: CLAN_TAG },
+            { tag: '#MEMBER', name: 'Current ClanInfo Name', clan_tag: CLAN_TAG },
         ]);
 
         // Materialize raids_ended notification and verify guest appears by API nick, not Unknown Player
@@ -687,7 +689,7 @@ describe('RaidService', () => {
         const notifications = notificationRepo.getPending(10, clock.nowEpochSeconds());
         expect(notifications).toHaveLength(1);
         expect(notifications[0]?.messageText).toContain('1. Guest Hero — 35000 золота');
-        expect(notifications[0]?.messageText).toContain('2. Updated Member — 25000 золота');
+        expect(notifications[0]?.messageText).toContain('2. Current ClanInfo Name — 25000 золота');
         expect(notifications[0]?.messageText).toContain('3. Resolved Guest — 15000 золота');
         expect(notifications[0]?.messageText).not.toContain('Unknown Player');
 
@@ -736,7 +738,7 @@ describe('RaidService', () => {
         expect(playersAfterSecond).toEqual([
             { tag: '#GUEST', name: 'Guest Hero', clan_tag: null },
             { tag: '#LEGACY_GUEST', name: 'Resolved Guest', clan_tag: null },
-            { tag: '#MEMBER', name: 'Updated Member', clan_tag: CLAN_TAG },
+            { tag: '#MEMBER', name: 'Current ClanInfo Name', clan_tag: CLAN_TAG },
             { tag: '#NAMELESS', name: 'Unknown Player', clan_tag: null },
         ]);
     });
@@ -1337,5 +1339,103 @@ describe('RaidService', () => {
         const pending = domainEventsRepo.getPendingDestinations(50);
         expect(pending).toHaveLength(1);
         expect(pending[0]?.eventType).toBe(APPLICATION_EVENT_TYPES.raidReminder);
+    });
+
+    it('never overwrites fresh ClanInfoService nicknames across multi-season raid backfills and repeated syncs, while filling placeholders newest-first', async () => {
+        const weekSeconds = 7 * 24 * SECONDS_PER_HOUR;
+        const oldStart = 1_700_000_000;
+        const latestStart = oldStart + 3 * weekSeconds;
+        const raidDuration = 72 * SECONDS_PER_HOUR;
+
+        const { db, clock, clansRepo, raidRepo, subscriptionRepo, domainEventsRepo } = setup(
+            latestStart + raidDuration + 60,
+        );
+        const txManager = new TransactionManager(db);
+        const recorder = new DomainEventRecorder(
+            new DomainEventPayloadSerializer(),
+            subscriptionRepo,
+            domainEventsRepo,
+        );
+
+        clansRepo.insertMinimalClan(CLAN_TAG);
+        // ClanInfoService wrote the player's renamed nickname
+        clansRepo.savePlayers([{ tag: '#RENAMED', name: 'NewClanInfoNick', clanTag: CLAN_TAG }]);
+        // Placeholder rows: empty string and 'Unknown Player'
+        db.connection
+            .prepare('INSERT INTO players(tag, name, clan_tag) VALUES (?, ?, ?)')
+            .run('#EMPTY_PLACEHOLDER', '', null);
+        clansRepo.insertMinimal('#UNKNOWN_PLACEHOLDER');
+
+        const apiClient: RaidApiClient = {
+            getCompleteRaidData: () => Promise.resolve(null),
+            getCompleteRaidSeasons: () =>
+                Promise.resolve([
+                    makeRaidData({
+                        startTime: latestStart,
+                        endTime: latestStart + raidDuration,
+                        state: 'ended',
+                        participants: [
+                            {
+                                playerTag: '#MULTI_GUEST',
+                                playerName: 'NewestGuestNick',
+                                attacksCount: 6,
+                                bonusAttack: 1,
+                                totalLoot: 20_000,
+                            },
+                            {
+                                playerTag: '#EMPTY_PLACEHOLDER',
+                                playerName: 'ResolvedFromLatest',
+                                attacksCount: 5,
+                                bonusAttack: 0,
+                                totalLoot: 10_000,
+                            },
+                        ],
+                    }),
+                    makeRaidData({
+                        startTime: oldStart,
+                        endTime: oldStart + raidDuration,
+                        state: 'ended',
+                        participants: [
+                            {
+                                playerTag: '#RENAMED',
+                                playerName: 'OldHistoricalNick',
+                                attacksCount: 6,
+                                bonusAttack: 1,
+                                totalLoot: 18_000,
+                            },
+                            {
+                                playerTag: '#MULTI_GUEST',
+                                playerName: 'OldGuestNick',
+                                attacksCount: 6,
+                                bonusAttack: 1,
+                                totalLoot: 15_000,
+                            },
+                            {
+                                playerTag: '#UNKNOWN_PLACEHOLDER',
+                                playerName: 'ResolvedFromHistory',
+                                attacksCount: 5,
+                                bonusAttack: 0,
+                                totalLoot: 12_000,
+                            },
+                        ],
+                    }),
+                ]),
+        };
+        const service = new RaidService(clansRepo, raidRepo, apiClient, txManager, recorder, clock);
+
+        const first = await service.updateData(CLAN_TAG);
+        const second = await service.updateData(CLAN_TAG);
+        expect(first.successFlag).toBe(true);
+        expect(second.successFlag).toBe(true);
+
+        const rows = db.connection
+            .prepare('SELECT tag, name, clan_tag FROM players ORDER BY tag ASC')
+            .all() as { tag: string; name: string; clan_tag: string | null }[];
+        expect(rows).toEqual([
+            { tag: '#EMPTY_PLACEHOLDER', name: 'ResolvedFromLatest', clan_tag: null },
+            { tag: '#MULTI_GUEST', name: 'NewestGuestNick', clan_tag: null },
+            { tag: '#RENAMED', name: 'NewClanInfoNick', clan_tag: CLAN_TAG },
+            { tag: '#UNKNOWN_PLACEHOLDER', name: 'ResolvedFromHistory', clan_tag: null },
+        ]);
     });
 });

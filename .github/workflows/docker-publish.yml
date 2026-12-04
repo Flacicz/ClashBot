@@ -63,6 +63,9 @@ jobs:
       - name: Test
         run: pnpm test
 
+      - name: Build
+        run: pnpm build
+
   ts-docker:
     name: TypeScript Docker build & smoke (ubuntu-24.04)
     runs-on: ubuntu-24.04
@@ -72,7 +75,7 @@ jobs:
       - name: Build TS Docker image
         run: docker build -t clashbot-ts:ci .
 
-      - name: Smoke test TS container (config, migrations, JSON stdout, SIGTERM <= 15s)
+      - name: Smoke test TS container (config, migrations, JSON stdout, SIGTERM <= 15s, outbox CLI)
         shell: bash
         run: |
           set -euo pipefail
@@ -80,11 +83,19 @@ jobs:
           SMOKE_DIR="$(mktemp -d)"
           CONTAINER_NAME="clashbot-ts-smoke-${GITHUB_RUN_ID:-local}"
           SINK_PID=""
+          SINK_PID_FILE="$SMOKE_DIR/sink.pid"
 
           cleanup() {
             docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+            if [ -f "$SINK_PID_FILE" ]; then
+              SINK_NODE_PID="$(cat "$SINK_PID_FILE" 2>/dev/null || sudo cat "$SINK_PID_FILE" 2>/dev/null || true)"
+              if [ -n "$SINK_NODE_PID" ]; then
+                sudo kill -TERM "$SINK_NODE_PID" >/dev/null 2>&1 || true
+              fi
+            fi
             if [ -n "$SINK_PID" ]; then
-              sudo kill "$SINK_PID" >/dev/null 2>&1 || true
+              sudo kill -TERM "$SINK_PID" >/dev/null 2>&1 || true
+              wait "$SINK_PID" 2>/dev/null || true
             fi
             sudo rm -rf "$SMOKE_DIR"
           }
@@ -114,9 +125,27 @@ jobs:
           # Локальный TCP-sink для api.telegram.org:443, чтобы контейнер не падал по 401
           # с dummy-токеном до отправки SIGTERM и проверял реальную отмену long polling.
           NODE_BIN="$(command -v node)"
-          sudo "$NODE_BIN" -e "const net = require('node:net'); const s = net.createServer((c) => c.resume()); s.listen(443, '127.0.0.1'); setTimeout(() => process.exit(0), 60000);" &
+          SINK_SCRIPT="const net = require('node:net'); const s = net.createServer((c) => c.resume()); const stop = () => { s.close(); process.exit(0); }; process.on('SIGTERM', stop); process.on('SIGINT', stop); s.listen(443, '127.0.0.1'); setTimeout(stop, 60000);"
+          sudo sh -c 'echo "$$" > "$1"; exec "$2" -e "$3"' _ "$SINK_PID_FILE" "$NODE_BIN" "$SINK_SCRIPT" &
           SINK_PID=$!
-          sleep 0.5
+
+          SINK_READY=0
+          for _ in $(seq 1 50); do
+            if "$NODE_BIN" -e "const net = require('node:net'); const s = net.connect({ host: '127.0.0.1', port: 443 }, () => { s.destroy(); process.exit(0); }); s.on('error', () => process.exit(1)); s.setTimeout(500, () => { s.destroy(); process.exit(1); });" >/dev/null 2>&1; then
+              SINK_READY=1
+              break
+            fi
+            if ! sudo kill -0 "$SINK_PID" 2>/dev/null; then
+              echo "Local TCP sink exited unexpectedly before port 443 became ready"
+              exit 1
+            fi
+            sleep 0.1
+          done
+
+          if [ "$SINK_READY" -ne 1 ]; then
+            echo "Timed out waiting for local TCP sink on 127.0.0.1:443"
+            exit 1
+          fi
 
           docker run -d \
             --name "$CONTAINER_NAME" \
@@ -227,16 +256,37 @@ jobs:
               import Database from "better-sqlite3";
               const db = new Database("/app/data/database.sqlite");
               const integrity = db.pragma("integrity_check", { simple: true });
+              const fkViolations = db.pragma("foreign_key_check");
               const row = db.prepare("SELECT COUNT(*) AS count, MAX(version) AS latest FROM schema_migrations").get();
               db.close();
               if (integrity !== "ok") {
                 throw new Error(`Unexpected PRAGMA integrity_check: ${String(integrity)}`);
               }
+              if (!Array.isArray(fkViolations) || fkViolations.length !== 0) {
+                throw new Error(`Unexpected PRAGMA foreign_key_check violations: ${JSON.stringify(fkViolations)}`);
+              }
               if (!row || row.count !== 17 || typeof row.latest !== "string" || !row.latest.startsWith("017_")) {
                 throw new Error(`Expected 17 SQLite migrations ending at 017_*, got: ${JSON.stringify(row)}`);
               }
-              console.log(`Verified SQLite integrity=ok, migrations=${row.count}, latest=${row.latest}`);
+              console.log(`Verified SQLite integrity=ok, foreign_key_check=ok, migrations=${row.count}, latest=${row.latest}`);
             '
+
+          OUTBOX_FAILED_OUT="$(docker run --rm \
+            -v "$SMOKE_DIR/config.json:/app/config.json:ro" \
+            -v "$SMOKE_DIR/data:/app/data" \
+            clashbot-ts:ci \
+            outbox failed --config /app/config.json)"
+          printf '%s\n' "$OUTBOX_FAILED_OUT"
+          printf '%s\n' "$OUTBOX_FAILED_OUT" | grep -q 'Failed-уведомления в outbox: 0'
+
+          OUTBOX_REQUEUE_OUT="$(docker run --rm \
+            -v "$SMOKE_DIR/config.json:/app/config.json:ro" \
+            -v "$SMOKE_DIR/data:/app/data" \
+            clashbot-ts:ci \
+            outbox requeue --config /app/config.json --dry-run)"
+          printf '%s\n' "$OUTBOX_REQUEUE_OUT"
+          printf '%s\n' "$OUTBOX_REQUEUE_OUT" | grep -q '\[DRY-RUN\]'
+          printf '%s\n' "$OUTBOX_REQUEUE_OUT" | grep -q 'Найдено failed-записей: 0'
 
       - name: Save the tested image
         if: github.ref == 'refs/heads/main'

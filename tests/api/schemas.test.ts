@@ -695,6 +695,125 @@ describe('CoC API zod schemas and domain mappers', () => {
                 expect((caught as CocApiError).retryable).toBe(false);
             }
         });
+
+        it('returns null before strict schema validation for non-target CWL matches with broken timestamps or members', () => {
+            const brokenForeignMatch = {
+                state: 'inWar',
+                preparationStartTime: undefined,
+                startTime: '00000000T00000',
+                endTime: 'invalid',
+                clan: {
+                    tag: '#OTHER1',
+                    members: [{ tag: '' }],
+                },
+                opponent: {
+                    tag: '#OTHER2',
+                    members: 'not-an-array',
+                },
+            };
+
+            // Normal + repeated: broken foreign match returns null deterministically for our clan
+            expect(
+                parseCwlWarResponse(brokenForeignMatch, '#OUR', '/clanwarleagues/wars/%23WAR1'),
+            ).toBeNull();
+            expect(
+                parseCwlWarResponse(brokenForeignMatch, '#OUR', '/clanwarleagues/wars/%23WAR1'),
+            ).toBeNull();
+
+            // Boundary: when our clan participates (including case-insensitive / without '#'), strict validation still throws
+            for (const matchingTarget of ['#OTHER1', '#other2', 'other1']) {
+                expect(() =>
+                    parseCwlWarResponse(
+                        brokenForeignMatch,
+                        matchingTarget,
+                        '/clanwarleagues/wars/%23WAR1',
+                    ),
+                ).toThrow(CocApiError);
+            }
+
+            // Boundary: incomplete or invalid participant envelope still falls through to strict validation
+            for (const incompleteEnvelope of [
+                { state: 'inWar', clan: { tag: '#OTHER1' } },
+                { state: 'inWar', opponent: { tag: '#OTHER2' } },
+                { state: 'inWar', clan: { tag: 'unknown' }, opponent: { tag: '#OTHER2' } },
+                { state: 'inWar', clan: { tag: '#OTHER1' }, opponent: { tag: '' } },
+                { state: 'inWar', clan: { tag: '#OTHER 1' }, opponent: { tag: '#OTHER2' } },
+            ]) {
+                let caught: unknown;
+                try {
+                    parseCwlWarResponse(incompleteEnvelope, '#OUR', '/clanwarleagues/wars/%23WAR1');
+                } catch (err) {
+                    caught = err;
+                }
+                expect(caught).toBeInstanceOf(CocApiError);
+                expect((caught as CocApiError).kind).toBe('invalid_schema');
+            }
+        });
+
+        it('produces identical warUID and timestamps for .000Z and Z formats across regular and CWL wars', () => {
+            const basePayload = {
+                state: 'inWar',
+                teamSize: 15,
+                clan: {
+                    tag: '#OUR',
+                    name: 'Our Clan',
+                    members: [{ tag: '#P1', name: 'P1', townhallLevel: 16, mapPosition: 1 }],
+                },
+                opponent: {
+                    tag: '#ENEMY',
+                    name: 'Enemy Clan',
+                    members: [{ tag: '#E1', name: 'E1', townhallLevel: 15, mapPosition: 1 }],
+                },
+            };
+
+            const withMillis = {
+                ...basePayload,
+                preparationStartTime: '20260401T120000.000Z',
+                startTime: '20260402T120000.000Z',
+                endTime: '20260403T120000.000Z',
+            };
+            const withoutMillis = {
+                ...basePayload,
+                preparationStartTime: '20260401T120000Z',
+                startTime: '20260402T120000Z',
+                endTime: '20260403T120000Z',
+            };
+
+            const regularWithMillis = parseCurrentWarResponse(
+                withMillis,
+                '#OUR',
+                '/clans/%23OUR/currentwar',
+            );
+            const regularWithoutMillis = parseCurrentWarResponse(
+                withoutMillis,
+                '#OUR',
+                '/clans/%23OUR/currentwar',
+            );
+            expect(regularWithMillis?.clanwar.warUID).toBe('#OUR_#ENEMY_#OUR_20260401T120000');
+            expect(regularWithoutMillis?.clanwar.warUID).toBe(regularWithMillis?.clanwar.warUID);
+            expect(regularWithoutMillis?.clanwar.preparationStartTime).toBe(
+                regularWithMillis?.clanwar.preparationStartTime,
+            );
+
+            const cwlWithMillis = parseCwlWarResponse(
+                withMillis,
+                '#OUR',
+                '/clanwarleagues/wars/%23WAR1',
+            );
+            const cwlWithoutMillis = parseCwlWarResponse(
+                withoutMillis,
+                '#OUR',
+                '/clanwarleagues/wars/%23WAR1',
+            );
+            const cwlWithoutMillisRepeated = parseCwlWarResponse(
+                withoutMillis,
+                '#OUR',
+                '/clanwarleagues/wars/%23WAR1',
+            );
+            expect(cwlWithMillis?.clanwar.warUID).toBe('#OUR_#ENEMY_#OUR_20260401T120000');
+            expect(cwlWithoutMillis?.clanwar.warUID).toBe(cwlWithMillis?.clanwar.warUID);
+            expect(cwlWithoutMillisRepeated?.clanwar.warUID).toBe(cwlWithMillis?.clanwar.warUID);
+        });
     });
 
     describe('parseRaidSeasonsResponse', () => {

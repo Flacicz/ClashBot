@@ -9,7 +9,8 @@ export function extractApiTime(value: string | undefined): string {
     }
 
     const dotIndex = value.indexOf('.');
-    return dotIndex === -1 ? value : value.slice(0, dotIndex);
+    const withoutFraction = dotIndex === -1 ? value : value.slice(0, dotIndex);
+    return withoutFraction.endsWith('Z') ? withoutFraction.slice(0, -1) : withoutFraction;
 }
 
 export function parseApiTimeToUnix(iso: string): number {

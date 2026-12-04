@@ -275,6 +275,55 @@ describe('ClansRepo', () => {
         ]);
     });
 
+    it('preserves existing non-placeholder player names when insertMinimal is called with preserveExistingName: true', () => {
+        const { db, repo } = createMigratedDb();
+
+        repo.saveClan(makeClan({ tag: '#CLAN1' }));
+        repo.savePlayers([{ tag: '#MEMBER', name: 'Fresh ClanInfo Nick', clanTag: '#CLAN1' }]);
+        repo.insertMinimal('#PLACEHOLDER_UNKNOWN');
+        db.connection
+            .prepare('INSERT INTO players(tag, name, clan_tag) VALUES (?, ?, ?)')
+            .run('#PLACEHOLDER_EMPTY', '', null);
+        db.connection
+            .prepare('INSERT INTO players(tag, name, clan_tag) VALUES (?, ?, ?)')
+            .run('#PLACEHOLDER_SPACES', '   ', '#CLAN1');
+
+        // Normal: new guest gets trimmed raid name, existing member keeps known name and clan_tag
+        repo.insertMinimal('#NEW_GUEST', '  Guest Hero  ', { preserveExistingName: true });
+        repo.insertMinimal('#MEMBER', 'Stale Raid Nick', { preserveExistingName: true });
+
+        // Edge: placeholder names ('Unknown Player', '', whitespace) are replaced; blank input does not clobber
+        repo.insertMinimal('#PLACEHOLDER_UNKNOWN', 'Resolved Unknown', {
+            preserveExistingName: true,
+        });
+        repo.insertMinimal('#PLACEHOLDER_EMPTY', 'Resolved Empty', { preserveExistingName: true });
+        repo.insertMinimal('#PLACEHOLDER_SPACES', 'Resolved Spaces', {
+            preserveExistingName: true,
+        });
+        repo.insertMinimal('#NEW_NAMELESS', '   ', { preserveExistingName: true });
+        repo.insertMinimal('#MEMBER', '', { preserveExistingName: true });
+
+        // Repeated: subsequent calls with different stale names remain idempotent and never overwrite known names
+        repo.insertMinimal('#MEMBER', 'Even Older Nick', { preserveExistingName: true });
+        repo.insertMinimal('#NEW_GUEST', 'Older Guest Nick', { preserveExistingName: true });
+        repo.insertMinimal('#PLACEHOLDER_UNKNOWN', 'Another Stale Nick', {
+            preserveExistingName: true,
+        });
+
+        const rows = db.connection
+            .prepare('SELECT tag, name, clan_tag FROM players ORDER BY tag ASC')
+            .all() as { tag: string; name: string; clan_tag: string | null }[];
+
+        expect(rows).toEqual([
+            { tag: '#MEMBER', name: 'Fresh ClanInfo Nick', clan_tag: '#CLAN1' },
+            { tag: '#NEW_GUEST', name: 'Guest Hero', clan_tag: null },
+            { tag: '#NEW_NAMELESS', name: 'Unknown Player', clan_tag: null },
+            { tag: '#PLACEHOLDER_EMPTY', name: 'Resolved Empty', clan_tag: null },
+            { tag: '#PLACEHOLDER_SPACES', name: 'Resolved Spaces', clan_tag: '#CLAN1' },
+            { tag: '#PLACEHOLDER_UNKNOWN', name: 'Resolved Unknown', clan_tag: null },
+        ]);
+    });
+
     it('saves complete clan data and returns latest player snapshots ordered by clan_rank', () => {
         const { tx, repo } = createMigratedDb();
 

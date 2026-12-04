@@ -167,7 +167,7 @@ export function acquireDatabaseInstanceLock(
             if (released) {
                 return;
             }
-            released = true;
+
             try {
                 if (lockDb.open) {
                     try {
@@ -178,10 +178,6 @@ export function acquireDatabaseInstanceLock(
                         lockDb.close();
                     }
                 }
-                logger?.info(
-                    { databasePath, lockPath },
-                    '[Lock] Single-instance database lock released',
-                );
             } catch (error: unknown) {
                 throw toDatabaseError(
                     error,
@@ -189,8 +185,16 @@ export function acquireDatabaseInstanceLock(
                     { databasePath, lockPath },
                 );
             } finally {
-                activeInProcessLocks.delete(canonicalKey);
+                if (!lockDb.open) {
+                    released = true;
+                    activeInProcessLocks.delete(canonicalKey);
+                }
             }
+
+            logger?.info(
+                { databasePath, lockPath },
+                '[Lock] Single-instance database lock released',
+            );
         },
     };
 }

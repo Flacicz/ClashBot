@@ -427,7 +427,7 @@ function splitOversizedLine(
         let end = cursor;
         let segmentVisible = 0;
         let lastWhitespaceIndex = -1;
-        let hasVisibleBeforeWhitespace = false;
+        let hasNonWhitespaceVisible = false;
 
         while (end < expanded.length) {
             const token = expanded[end];
@@ -449,13 +449,12 @@ function splitOversizedLine(
                 break;
             }
 
-            if (
-                token.kind === 'text' &&
-                WHITESPACE_ONLY_PATTERN.test(token.raw) &&
-                segmentVisible > 0
-            ) {
-                lastWhitespaceIndex = end;
-                hasVisibleBeforeWhitespace = true;
+            if (token.kind === 'text' && WHITESPACE_ONLY_PATTERN.test(token.raw)) {
+                if (hasNonWhitespaceVisible) {
+                    lastWhitespaceIndex = end;
+                }
+            } else if (token.visibleLength > 0) {
+                hasNonWhitespaceVisible = true;
             }
 
             segmentVisible += token.visibleLength;
@@ -467,8 +466,9 @@ function splitOversizedLine(
             return;
         }
 
-        // Prefer breaking at the last whitespace boundary when available to avoid mid-word splits.
-        if (hasVisibleBeforeWhitespace && lastWhitespaceIndex > cursor) {
+        // Prefer breaking at the last whitespace boundary after non-whitespace visible content
+        // to avoid mid-word splits and whitespace-only chunks.
+        if (lastWhitespaceIndex > cursor) {
             builder.pushTokens(expanded.slice(cursor, lastWhitespaceIndex));
             builder.flush();
             cursor = lastWhitespaceIndex + 1;
@@ -583,7 +583,7 @@ export function splitHtmlMessage(html: string, options: SplitHtmlMessageOptions 
 
         const rawChunks = splitTokensIntoRawChunks(tokens, contentBudget);
         if (rawChunks.length === 0) {
-            return [html.slice(0, maxVisibleLength)];
+            return [''];
         }
         if (rawChunks.length === 1) {
             const single = rawChunks[0];
@@ -616,8 +616,11 @@ export function splitHtmlMessage(html: string, options: SplitHtmlMessageOptions 
         maxVisibleLength - partIndicatorVisibleLength(estimatedPartCount, estimatedPartCount),
     );
     const rawChunks = splitTokensIntoRawChunks(tokens, fallbackBudget);
-    if (rawChunks.length <= 1) {
-        return rawChunks.length === 1 && rawChunks[0] !== undefined ? [rawChunks[0]] : [html];
+    if (rawChunks.length === 0) {
+        return [''];
+    }
+    if (rawChunks.length === 1 && rawChunks[0] !== undefined) {
+        return [rawChunks[0]];
     }
     const totalParts = rawChunks.length;
     return rawChunks.map((chunk, index) => `${chunk}${formatPartIndicator(index + 1, totalParts)}`);

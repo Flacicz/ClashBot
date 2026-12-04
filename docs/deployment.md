@@ -45,12 +45,12 @@ Multi-stage сборка на базе `node:24-slim` (контекст огра
 [Workflow `.github/workflows/docker-publish.yml`](../.github/workflows/docker-publish.yml) запускается на `ubuntu-24.04` при `pull_request` и `push` в `main` (а также вручную через `workflow_dispatch`):
 
 1. **`diff-hygiene`**: проверяет `git diff --check` (пробелы, окончания строк, маркеры конфликтов).
-2. **`ts-checks`**: на Node.js 24 и `pnpm` выполняет `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm lint`, `pnpm format:check`, `pnpm test`.
+2. **`ts-checks`**: на Node.js 24 и `pnpm` выполняет `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm lint`, `pnpm format:check`, `pnpm test`, `pnpm build`.
 3. **`ts-docker`**: собирает образ (`docker build -t clashbot-ts:ci .`) и прогоняет smoke-тест контейнера:
-   - поднимает локальную TCP-заглушку для `api.telegram.org:443` (`--network host`, `--add-host api.telegram.org:127.0.0.1`) с тестовыми токенами и временными `config.json` и `data/`;
+   - поднимает локальную TCP-заглушку для `api.telegram.org:443` (`--network host`, `--add-host api.telegram.org:127.0.0.1`), дожидается готовности порта и запускает контейнер с тестовыми токенами и временными `config.json` и `data/`;
    - ждёт в логах `[Main] Bot is running`, проверяет запуск процесса от непривилегированного пользователя (`id -u` == `1000`), отправляет `docker stop -t 15` и проверяет остановку за `<= 15` секунд с `ExitCode=0`;
    - проверяет пустой `stderr`, валидный JSON `pino` в `stdout`, наличие маркеров старта, миграций и остановки, отсутствие утечки токенов;
-   - проверяет на созданной БД `PRAGMA integrity_check` (`ok`) и 17 применённых миграций (`017_*`).
+   - проверяет на созданной БД `PRAGMA integrity_check` (`ok`), `PRAGMA foreign_key_check` (без нарушений) и 17 применённых миграций (`017_*`), а также smoke-команды `outbox failed` и `outbox requeue --dry-run` внутри собранного образа.
 4. **`publish`** (только на `push` в `main` репозитория `Flacicz/ClashBot` после успеха всех проверок): публикует проверенный образ в `ghcr.io/flacicz/clashbot` с двумя тегами — `sha-<7chars>` и `latest`.
 
 Локальная проверка Docker-сборки:
@@ -176,12 +176,13 @@ ClashBot работает с SQLite в режиме `WAL` (`PRAGMA journal_mode 
 
 Скрипт [`scripts/backup-sqlite.sh`](../scripts/backup-sqlite.sh):
 
-1. защищается от параллельного запуска через `flock -n` (`$BACKUP_DIR/.backup.lock`);
-2. снимает онлайн-снимок без остановки контейнера через `sqlite3 -cmd ".timeout 5000" "$DB_PATH" ".backup ..."`;
-3. проверяет снимок командой `PRAGMA integrity_check;` (требуется `ok`);
-4. сжимает снимок через `gzip` и проверяет архив `gzip -t`;
-5. при запуске без `--local-only` выгружает архив через `rclone copy` в `$RCLONE_REMOTE`;
-6. хранит локально `RETENTION_COUNT` (по умолчанию `14`) самых свежих архивов `clashbot_YYYYMMDD_HHMMSS.sqlite.gz`.
+1. устанавливает `umask 077`, чтобы временные снимки, lock-файл и итоговые архивы создавались с правами `0600` (доступ только владельцу; новый каталог бэкапов — `0700`);
+2. защищается от параллельного запуска через `flock -n` (`$BACKUP_DIR/.backup.lock`);
+3. снимает онлайн-снимок без остановки контейнера через `sqlite3 -cmd ".timeout 5000" "$DB_PATH" ".backup ..."`;
+4. проверяет снимок командой `PRAGMA integrity_check;` (требуется `ok`);
+5. сжимает снимок через `gzip` и проверяет архив `gzip -t`;
+6. при запуске без `--local-only` выгружает архив через `rclone copy` в `$RCLONE_REMOTE`;
+7. хранит локально `RETENTION_COUNT` (по умолчанию `14`) самых свежих архивов `clashbot_YYYYMMDD_HHMMSS.sqlite.gz`.
 
 Переменные окружения и флаги скрипта:
 

@@ -2,7 +2,7 @@ import type { ClanwarsLeagueMember, ClanwarsLeagueSeason } from '../../api/model
 import { DatabaseError } from '../../common/errors.js';
 import { Database, type SqliteConnection } from '../database.js';
 import { toDatabaseError } from '../sqliteErrors.js';
-import { calculateClanwarOutcome, ClanwarOutcome, type ClanwarReference } from './clanwarRepo.js';
+import { calculateClanwarOutcome, ClanwarOutcome, type ClanwarReference } from './clanwar/types.js';
 
 export type { ClanwarsLeagueMember, ClanwarsLeagueSeason };
 
