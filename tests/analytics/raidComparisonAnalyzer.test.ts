@@ -3,7 +3,12 @@ import { describe, expect, it } from 'vitest';
 import {
     buildRaidComparisonData,
     calculateRaidHistoricalAverages,
+    calculateRaidLootSignificanceThreshold,
+    classifyRaidMetricChange,
     compareRaidWithHistoricalAverage,
+    MIN_RELIABLE_SAMPLE_SIZE,
+    RAID_SIGNIFICANCE_THRESHOLDS,
+    RaidMetricChangeDirection,
     RaidPerformanceTrend,
     raidsAnalytics,
     type RaidHistoricalAverages,
@@ -48,9 +53,10 @@ function makeHistoricalAverages(
     averageLootPerUsedAttack: number,
     averageParticipantsWithAllAttacksUsedRate: number,
     averageParticipantsWithoutAttacksRate: number,
+    raidsCount = 3,
 ): RaidHistoricalAverages {
     return {
-        raidsCount: 3,
+        raidsCount,
         averageLootPerUsedAttack,
         averageParticipantsWithAllAttacksUsedRate,
         averageParticipantsWithoutAttacksRate,
@@ -218,6 +224,7 @@ describe('raidComparisonAnalyzer.compareRaidWithHistoricalAverage', () => {
             improvedMetricsRate: 1.0,
             worsenedMetricsRate: 0.0,
             unchangedMetricsRate: 0.0,
+            isSmallSample: false,
         });
     });
 
@@ -235,6 +242,7 @@ describe('raidComparisonAnalyzer.compareRaidWithHistoricalAverage', () => {
             improvedMetricsRate: 0.0,
             worsenedMetricsRate: 1.0,
             unchangedMetricsRate: 0.0,
+            isSmallSample: false,
         });
     });
 
@@ -252,6 +260,7 @@ describe('raidComparisonAnalyzer.compareRaidWithHistoricalAverage', () => {
             improvedMetricsRate: 0.0,
             worsenedMetricsRate: 0.0,
             unchangedMetricsRate: 1.0,
+            isSmallSample: false,
         });
 
         // 1 improved, 1 worsened, 1 unchanged
@@ -269,6 +278,7 @@ describe('raidComparisonAnalyzer.compareRaidWithHistoricalAverage', () => {
             improvedMetricsRate: 1.0 / 3.0,
             worsenedMetricsRate: 1.0 / 3.0,
             unchangedMetricsRate: 1.0 / 3.0,
+            isSmallSample: false,
         });
     });
 
@@ -286,6 +296,7 @@ describe('raidComparisonAnalyzer.compareRaidWithHistoricalAverage', () => {
             improvedMetricsRate: 0.0,
             worsenedMetricsRate: 0.0,
             unchangedMetricsRate: 1.0,
+            isSmallSample: false,
         });
     });
 
@@ -303,6 +314,129 @@ describe('raidComparisonAnalyzer.compareRaidWithHistoricalAverage', () => {
             improvedMetricsRate: 1.0 / 3.0,
             worsenedMetricsRate: 2.0 / 3.0,
             unchangedMetricsRate: 0.0,
+            isSmallSample: false,
+        });
+    });
+
+    it('flags isSmallSample when historical raidsCount is below MIN_RELIABLE_SAMPLE_SIZE (3)', () => {
+        expect(MIN_RELIABLE_SAMPLE_SIZE).toBe(3);
+        const currentRaid = makeRaidStats(4, 1_200_000, 8, 100, 120, 20, 24, 14, 4);
+
+        expect(
+            compareRaidWithHistoricalAverage(
+                currentRaid,
+                makeHistoricalAverages(12_000, 0.7, 0.16, 1),
+            ).isSmallSample,
+        ).toBe(true);
+        expect(
+            compareRaidWithHistoricalAverage(
+                currentRaid,
+                makeHistoricalAverages(12_000, 0.7, 0.16, 2),
+            ).isSmallSample,
+        ).toBe(true);
+        expect(
+            compareRaidWithHistoricalAverage(
+                currentRaid,
+                makeHistoricalAverages(12_000, 0.7, 0.16, 3),
+            ).isSmallSample,
+        ).toBe(false);
+
+        const prev = makeRaidStats(1, 1_200_000, 8, 100, 120, 20, 24, 14, 4);
+        expect(
+            buildRaidComparisonData(currentRaid, [prev]).performanceComparison?.isSmallSample,
+        ).toBe(true);
+        expect(
+            buildRaidComparisonData(currentRaid, [prev, prev]).performanceComparison?.isSmallSample,
+        ).toBe(true);
+        expect(
+            buildRaidComparisonData(currentRaid, [prev, prev, prev]).performanceComparison
+                ?.isSmallSample,
+        ).toBe(false);
+    });
+
+    it('treats deviations within significance thresholds (±3% loot, ±0.02 rates) as unchanged', () => {
+        expect(RAID_SIGNIFICANCE_THRESHOLDS).toEqual({
+            lootPerUsedAttackRelative: 0.03,
+            participantsWithAllAttacksUsedRate: 0.02,
+            participantsWithoutAttacksRate: 0.02,
+        });
+
+        // Loot ±3% relative to historical average
+        const lootThreshold = calculateRaidLootSignificanceThreshold(10_000);
+        expect(lootThreshold).toBe(300);
+        expect(classifyRaidMetricChange(10_000, 10_300, true, lootThreshold)).toBe(
+            RaidMetricChangeDirection.Unchanged,
+        );
+        expect(classifyRaidMetricChange(10_000, 9_700, true, lootThreshold)).toBe(
+            RaidMetricChangeDirection.Unchanged,
+        );
+        expect(classifyRaidMetricChange(10_000, 10_301, true, lootThreshold)).toBe(
+            RaidMetricChangeDirection.Improved,
+        );
+        expect(classifyRaidMetricChange(10_000, 9_699, true, lootThreshold)).toBe(
+            RaidMetricChangeDirection.Worsened,
+        );
+        // Fractional relative boundary (13_850 * 1.03 = 14_265.5)
+        expect(
+            classifyRaidMetricChange(
+                13_850,
+                13_850 * 1.03,
+                true,
+                calculateRaidLootSignificanceThreshold(13_850),
+            ),
+        ).toBe(RaidMetricChangeDirection.Unchanged);
+        // Zero baseline: 0 -> 0 unchanged, 0 -> positive improved
+        expect(
+            classifyRaidMetricChange(0, 0, true, calculateRaidLootSignificanceThreshold(0)),
+        ).toBe(RaidMetricChangeDirection.Unchanged);
+        expect(
+            classifyRaidMetricChange(0, 100, true, calculateRaidLootSignificanceThreshold(0)),
+        ).toBe(RaidMetricChangeDirection.Improved);
+
+        // Rate ±0.02 boundaries (including binary64 tricky 0.30 -> 0.32)
+        expect(classifyRaidMetricChange(0.3, 0.32, true, 0.02)).toBe(
+            RaidMetricChangeDirection.Unchanged,
+        );
+        expect(classifyRaidMetricChange(0.32, 0.3, true, 0.02)).toBe(
+            RaidMetricChangeDirection.Unchanged,
+        );
+        expect(classifyRaidMetricChange(0.3, 0.321, true, 0.02)).toBe(
+            RaidMetricChangeDirection.Improved,
+        );
+        expect(classifyRaidMetricChange(0.3, 0.279, true, 0.02)).toBe(
+            RaidMetricChangeDirection.Worsened,
+        );
+
+        // Micro-fluctuations across all 3 primary raid metrics => Similar (3 unchanged)
+        // Loot/attack: 10_300 vs 10_000 (+3.0% => unchanged)
+        // All attacks used rate: 31/50 = 0.62 vs 0.60 (+0.02 => unchanged)
+        // Without attacks rate: 11/50 = 0.22 vs 0.20 (+0.02 => unchanged)
+        const currentMicro = makeRaidStats(4, 1_030_000, 8, 100, 120, 50, 50, 31, 11);
+        const avgMicro = makeHistoricalAverages(10_000, 0.6, 0.2, 3);
+        expect(compareRaidWithHistoricalAverage(currentMicro, avgMicro)).toEqual({
+            trend: RaidPerformanceTrend.Similar,
+            improvedMetrics: 0,
+            worsenedMetrics: 0,
+            unchangedMetrics: 3,
+            totalMetrics: 3,
+            improvedMetricsRate: 0.0,
+            worsenedMetricsRate: 0.0,
+            unchangedMetricsRate: 1.0,
+            isSmallSample: false,
+        });
+
+        // Just beyond thresholds: loot +3.1% (improved), full rate -2.5 pp (worsened), no-attacks -2.5 pp (improved)
+        const currentBeyond = makeRaidStats(4, 1_031_000, 8, 100, 120, 40, 40, 23, 7); // full=0.575 (-0.025), noAtk=0.175 (-0.025)
+        expect(compareRaidWithHistoricalAverage(currentBeyond, avgMicro)).toEqual({
+            trend: RaidPerformanceTrend.Better,
+            improvedMetrics: 2,
+            worsenedMetrics: 1,
+            unchangedMetrics: 0,
+            totalMetrics: 3,
+            improvedMetricsRate: 2.0 / 3.0,
+            worsenedMetricsRate: 1.0 / 3.0,
+            unchangedMetricsRate: 0.0,
+            isSmallSample: false,
         });
     });
 });

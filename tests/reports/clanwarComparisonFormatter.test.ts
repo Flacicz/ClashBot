@@ -752,4 +752,77 @@ describe('ClanwarComparisonFormatter (golden parity)', () => {
             'three-previous-wars-similar-tie',
         );
     });
+
+    it('matches golden snapshot: micro-fluctuations within significance thresholds stay unchanged with no small-sample warning for 3 wars', () => {
+        const makeBaselineWar = (opponentTag: string, opponentName: string): ClanwarWarStats => ({
+            homeStars: 120,
+            opponentStars: 115,
+            homeDestruction: 85.0,
+            opponentDestruction: 82.0,
+            result: ClanwarOutcome.Victory,
+            maxAttacks: 100,
+            attacksUsed: 96,
+            teamSize: 50,
+            totalAttackStars: 240,
+            averageStarsPerAttack: 2.5,
+            averageDestructionPerAttack: 85.0,
+            disciplineStats: {
+                playersWithoutAttacks: 1,
+                playersWithOneAttack: 2,
+                firstAttacksNotOnMirror: 5,
+            },
+            homeClanTag: '#HOME',
+            homeClanName: 'Aurus',
+            opponentClanTag: opponentTag,
+            opponentClanName: opponentName,
+        });
+
+        const currentWar: ClanwarWarStats = {
+            homeStars: 121,
+            opponentStars: 118,
+            homeDestruction: 83.6,
+            opponentDestruction: 81.0,
+            result: ClanwarOutcome.Victory,
+            maxAttacks: 100,
+            attacksUsed: 95,
+            teamSize: 50,
+            totalAttackStars: 241,
+            averageStarsPerAttack: 2.54,
+            averageDestructionPerAttack: 83.6,
+            disciplineStats: {
+                playersWithoutAttacks: 2,
+                playersWithOneAttack: 1,
+                firstAttacksNotOnMirror: 4,
+            },
+            homeClanTag: '#HOME',
+            homeClanName: 'Aurus',
+            opponentClanTag: '#OPP4',
+            opponentClanName: 'SteadyClan',
+        };
+
+        const prev1 = makeBaselineWar('#OPP3', 'BaseClan');
+        const prev2 = makeBaselineWar('#OPP2', 'BaseClan2');
+        const prev3 = makeBaselineWar('#OPP1', 'BaseClan3');
+
+        const report3 = ClanwarComparisonFormatter.buildReport(
+            buildComparisonData(currentWar, [prev1, prev2, prev3]),
+        );
+        expect(report3).not.toContain('Малая выборка');
+        expectMatchesGolden(report3, 'clanwarComparison', 'micro-fluctuations-within-thresholds');
+
+        // Verify small-sample warning boundary for 1 and 2 previous wars
+        const report1 = ClanwarComparisonFormatter.buildReport(
+            buildComparisonData(currentWar, [prev1]),
+        );
+        expect(report1).toContain(
+            'ℹ️ Малая выборка: в истории меньше 3 завершённых КВ (1 из 3), оценка предварительная.',
+        );
+
+        const report2 = ClanwarComparisonFormatter.buildReport(
+            buildComparisonData(currentWar, [prev1, prev2]),
+        );
+        expect(report2).toContain(
+            'ℹ️ Малая выборка: в истории меньше 3 завершённых КВ (2 из 3), оценка предварительная.',
+        );
+    });
 });

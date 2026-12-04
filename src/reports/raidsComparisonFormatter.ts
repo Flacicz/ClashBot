@@ -1,5 +1,10 @@
 import {
     buildRaidComparisonData,
+    calculateRaidLootSignificanceThreshold,
+    classifyRaidMetricChange,
+    MIN_RELIABLE_SAMPLE_SIZE,
+    RAID_SIGNIFICANCE_THRESHOLDS,
+    RaidMetricChangeDirection,
     RaidPerformanceTrend,
     type RaidComparisonData,
 } from '../analytics/raidComparisonAnalyzer.js';
@@ -16,6 +21,8 @@ export interface RaidComparisonReader {
 }
 
 const PREVIOUS_RAIDS_FOR_REPORT = 3;
+const ACTIVITY_RATE_SIGNIFICANCE_THRESHOLD =
+    RAID_SIGNIFICANCE_THRESHOLDS.participantsWithoutAttacksRate;
 
 function calculateRate(value: number, total: number): number {
     if (total <= 0.0) {
@@ -86,13 +93,16 @@ function formatMetricStatus(
     previousValue: number,
     currentValue: number,
     higherIsBetter: boolean,
+    threshold: number,
 ): string {
-    if (currentValue === previousValue) {
-        return '➖ без изменений';
+    switch (classifyRaidMetricChange(previousValue, currentValue, higherIsBetter, threshold)) {
+        case RaidMetricChangeDirection.Unchanged:
+            return '➖ без изменений';
+        case RaidMetricChangeDirection.Improved:
+            return '✅ лучше';
+        case RaidMetricChangeDirection.Worsened:
+            return '⚠️ хуже';
     }
-
-    const improved = higherIsBetter ? currentValue > previousValue : currentValue < previousValue;
-    return improved ? '✅ лучше' : '⚠️ хуже';
 }
 
 function formatAverageNumber(value: number): string {
@@ -172,11 +182,12 @@ function formatRateComparison(
     previousDetails: string,
     currentDetails: string,
     higherIsBetter: boolean,
+    threshold: number,
 ): string {
     return (
         `${label}:\n` +
         `${formatRate(previousRate)} → ${formatRate(currentRate)}` +
-        ` (${formatRateDelta(previousRate, currentRate)}; ${previousDetails} → ${currentDetails}; ${formatMetricStatus(previousRate, currentRate, higherIsBetter)})\n`
+        ` (${formatRateDelta(previousRate, currentRate)}; ${previousDetails} → ${currentDetails}; ${formatMetricStatus(previousRate, currentRate, higherIsBetter, threshold)})\n`
     );
 }
 
@@ -184,10 +195,11 @@ function formatLootPerAttackComparison(
     previousLootPerAttack: number,
     currentLootPerAttack: number,
 ): string {
+    const threshold = calculateRaidLootSignificanceThreshold(previousLootPerAttack);
     return (
         '💰 Средняя добыча золота за использованную атаку:\n' +
         `${formatInteger(roundHalfAwayFromZero(previousLootPerAttack))} → ${formatInteger(roundHalfAwayFromZero(currentLootPerAttack))}` +
-        ` (${formatSignedInteger(roundHalfAwayFromZero(currentLootPerAttack - previousLootPerAttack))}; ${formatMetricStatus(previousLootPerAttack, currentLootPerAttack, true)})\n`
+        ` (${formatSignedInteger(roundHalfAwayFromZero(currentLootPerAttack - previousLootPerAttack))}; ${formatMetricStatus(previousLootPerAttack, currentLootPerAttack, true, threshold)})\n`
     );
 }
 
@@ -214,6 +226,7 @@ function formatDisciplineComparison(
         previousFullDetails,
         currentFullDetails,
         true,
+        RAID_SIGNIFICANCE_THRESHOLDS.participantsWithAllAttacksUsedRate,
     );
 
     section += formatRateComparison(
@@ -223,6 +236,7 @@ function formatDisciplineComparison(
         previousIncompleteDetails,
         currentIncompleteDetails,
         false,
+        RAID_SIGNIFICANCE_THRESHOLDS.participantsWithAllAttacksUsedRate,
     );
 
     section += formatRateComparison(
@@ -232,6 +246,7 @@ function formatDisciplineComparison(
         previousNoAttackDetails,
         currentNoAttackDetails,
         false,
+        RAID_SIGNIFICANCE_THRESHOLDS.participantsWithoutAttacksRate,
     );
 
     return section;
@@ -256,6 +271,7 @@ function formatActivityComparison(
         previousUsageDetails,
         currentUsageDetails,
         true,
+        ACTIVITY_RATE_SIGNIFICANCE_THRESHOLD,
     );
 
     section += formatRateComparison(
@@ -265,6 +281,7 @@ function formatActivityComparison(
         previousParticipantsDetails,
         currentParticipantsDetails,
         true,
+        RAID_SIGNIFICANCE_THRESHOLDS.participantsWithoutAttacksRate,
     );
 
     return section;
@@ -445,6 +462,9 @@ function formatHistoricalComparison(reportData: RaidComparisonData): string {
 
     let section = `\n${formatHistoricalAveragesLabel(average.raidsCount)}\n`;
     section += 'Для долевых метрик изменение указано в процентных пунктах (п.п.).\n';
+    if (average.raidsCount < MIN_RELIABLE_SAMPLE_SIZE) {
+        section += `ℹ️ Малая выборка: в истории меньше ${String(MIN_RELIABLE_SAMPLE_SIZE)} завершённых рейдов (${String(average.raidsCount)} из ${String(MIN_RELIABLE_SAMPLE_SIZE)}), оценка предварительная.\n`;
+    }
     section += '\n📌 Основные метрики:\n';
 
     section += formatLootPerAttackComparison(

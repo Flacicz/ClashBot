@@ -16,6 +16,24 @@ export interface ClanwarHistoricalAverages {
     readonly averageFirstAttacksNotOnMirrorRate: number;
 }
 
+export const MIN_RELIABLE_SAMPLE_SIZE = 3;
+
+export const CLANWAR_SIGNIFICANCE_THRESHOLDS = {
+    averageStarsPerAttack: 0.05,
+    averageDestructionPerAttack: 1.5,
+    playersWithoutAttacksRate: 0.02,
+    firstAttacksNotOnMirrorRate: 0.02,
+} as const;
+
+export const MetricChangeDirection = {
+    Improved: 'improved',
+    Worsened: 'worsened',
+    Unchanged: 'unchanged',
+} as const;
+
+export type MetricChangeDirectionValue =
+    (typeof MetricChangeDirection)[keyof typeof MetricChangeDirection];
+
 export const ClanwarPerformanceTrend = {
     Better: 'better',
     Worse: 'worse',
@@ -34,6 +52,7 @@ export interface ClanwarPerformanceComparison {
     readonly improvedMetricsRate: number;
     readonly worsenedMetricsRate: number;
     readonly unchangedMetricsRate: number;
+    readonly isSmallSample: boolean;
 }
 
 export interface ClanwarComparisonOptions {
@@ -50,12 +69,28 @@ export interface ClanwarComparisonData {
 }
 
 const AVERAGE_WARS_COUNT = 3;
+const FLOAT_TOLERANCE_RATIO = 1e-9;
 
 function calculateRate(value: number, total: number): number {
     if (total <= 0) {
         return 0.0;
     }
     return value / total;
+}
+
+export function classifyClanwarMetricChange(
+    baselineValue: number,
+    currentValue: number,
+    higherIsBetter: boolean,
+    threshold: number,
+): MetricChangeDirectionValue {
+    const delta = currentValue - baselineValue;
+    if (threshold <= 0 ? delta === 0 : Math.abs(delta) <= threshold * (1 + FLOAT_TOLERANCE_RATIO)) {
+        return MetricChangeDirection.Unchanged;
+    }
+
+    const improved = higherIsBetter ? delta > 0 : delta < 0;
+    return improved ? MetricChangeDirection.Improved : MetricChangeDirection.Worsened;
 }
 
 export function calculateHistoricalAverages(
@@ -128,40 +163,47 @@ export function compareWithHistoricalAverage(
     let worsenedMetrics = 0;
     let unchangedMetrics = 0;
 
-    const compareHigherIsBetter = (currentValue: number, historicalValue: number): void => {
-        if (currentValue > historicalValue) {
-            improvedMetrics += 1;
-        } else if (currentValue < historicalValue) {
-            worsenedMetrics += 1;
-        } else {
-            unchangedMetrics += 1;
+    const recordComparison = (
+        historicalValue: number,
+        currentValue: number,
+        higherIsBetter: boolean,
+        threshold: number,
+    ): void => {
+        switch (
+            classifyClanwarMetricChange(historicalValue, currentValue, higherIsBetter, threshold)
+        ) {
+            case MetricChangeDirection.Improved:
+                improvedMetrics += 1;
+                break;
+            case MetricChangeDirection.Worsened:
+                worsenedMetrics += 1;
+                break;
+            case MetricChangeDirection.Unchanged:
+                unchangedMetrics += 1;
+                break;
         }
     };
 
-    const compareLowerIsBetter = (currentValue: number, historicalValue: number): void => {
-        if (currentValue < historicalValue) {
-            improvedMetrics += 1;
-        } else if (currentValue > historicalValue) {
-            worsenedMetrics += 1;
-        } else {
-            unchangedMetrics += 1;
-        }
-    };
-
-    compareHigherIsBetter(
-        currentWar.averageStarsPerAttack,
+    recordComparison(
         historicalAverages.averageStarsPerAttack,
+        currentWar.averageStarsPerAttack,
+        true,
+        CLANWAR_SIGNIFICANCE_THRESHOLDS.averageStarsPerAttack,
     );
-    compareHigherIsBetter(
-        currentWar.averageDestructionPerAttack,
+    recordComparison(
         historicalAverages.averageDestructionPerAttack,
+        currentWar.averageDestructionPerAttack,
+        true,
+        CLANWAR_SIGNIFICANCE_THRESHOLDS.averageDestructionPerAttack,
     );
     // The missed-attacks rate is kept as an activity context metric in the
     // report. It describes overall attack usage and is not part of the
     // primary score.
-    compareLowerIsBetter(
-        currentPlayersWithoutAttacksRate,
+    recordComparison(
         historicalAverages.averagePlayersWithoutAttacksRate,
+        currentPlayersWithoutAttacksRate,
+        false,
+        CLANWAR_SIGNIFICANCE_THRESHOLDS.playersWithoutAttacksRate,
     );
     if (mirrorRuleEnabled) {
         const currentFirstAttacksNotOnMirror = currentWar.disciplineStats.firstAttacksNotOnMirror;
@@ -169,9 +211,11 @@ export function compareWithHistoricalAverage(
             currentFirstAttacksNotOnMirror,
             currentWar.teamSize - currentWar.disciplineStats.playersWithoutAttacks,
         );
-        compareLowerIsBetter(
-            currentFirstAttacksNotOnMirrorRate,
+        recordComparison(
             historicalAverages.averageFirstAttacksNotOnMirrorRate,
+            currentFirstAttacksNotOnMirrorRate,
+            false,
+            CLANWAR_SIGNIFICANCE_THRESHOLDS.firstAttacksNotOnMirrorRate,
         );
     }
 
@@ -193,6 +237,7 @@ export function compareWithHistoricalAverage(
         improvedMetricsRate: calculateRate(improvedMetrics, totalMetrics),
         worsenedMetricsRate: calculateRate(worsenedMetrics, totalMetrics),
         unchangedMetricsRate: calculateRate(unchangedMetrics, totalMetrics),
+        isSmallSample: historicalAverages.warsCount < MIN_RELIABLE_SAMPLE_SIZE,
     };
 }
 

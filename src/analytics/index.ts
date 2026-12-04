@@ -1,13 +1,18 @@
 export {
     buildComparisonData,
     calculateHistoricalAverages,
+    CLANWAR_SIGNIFICANCE_THRESHOLDS,
     ClanwarPerformanceTrend,
+    classifyClanwarMetricChange,
     compareWithHistoricalAverage,
+    MetricChangeDirection,
+    MIN_RELIABLE_SAMPLE_SIZE,
     type ClanwarComparisonData,
     type ClanwarComparisonOptions,
     type ClanwarHistoricalAverages,
     type ClanwarPerformanceComparison,
     type ClanwarPerformanceTrendValue,
+    type MetricChangeDirectionValue,
 } from './clanwarComparisonAnalyzer.js';
 export {
     calculateAttackStats,
@@ -23,11 +28,16 @@ export {
 export {
     buildRaidComparisonData,
     calculateRaidHistoricalAverages,
+    calculateRaidLootSignificanceThreshold,
+    classifyRaidMetricChange,
     compareRaidWithHistoricalAverage,
+    RAID_SIGNIFICANCE_THRESHOLDS,
+    RaidMetricChangeDirection,
     RaidPerformanceTrend,
     raidsAnalytics,
     type RaidComparisonData,
     type RaidHistoricalAverages,
+    type RaidMetricChangeDirectionValue,
     type RaidPerformanceComparison,
     type RaidPerformanceTrendValue,
 } from './raidComparisonAnalyzer.js';

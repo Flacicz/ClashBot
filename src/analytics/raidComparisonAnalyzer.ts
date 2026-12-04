@@ -21,6 +21,23 @@ export interface RaidHistoricalAverages {
     readonly averageDefensiveReward: number;
 }
 
+export const MIN_RELIABLE_SAMPLE_SIZE = 3;
+
+export const RAID_SIGNIFICANCE_THRESHOLDS = {
+    lootPerUsedAttackRelative: 0.03,
+    participantsWithAllAttacksUsedRate: 0.02,
+    participantsWithoutAttacksRate: 0.02,
+} as const;
+
+export const RaidMetricChangeDirection = {
+    Improved: 'improved',
+    Worsened: 'worsened',
+    Unchanged: 'unchanged',
+} as const;
+
+export type RaidMetricChangeDirectionValue =
+    (typeof RaidMetricChangeDirection)[keyof typeof RaidMetricChangeDirection];
+
 export const RaidPerformanceTrend = {
     Better: 'better',
     Worse: 'worse',
@@ -39,6 +56,7 @@ export interface RaidPerformanceComparison {
     readonly improvedMetricsRate: number;
     readonly worsenedMetricsRate: number;
     readonly unchangedMetricsRate: number;
+    readonly isSmallSample: boolean;
 }
 
 export interface RaidComparisonData {
@@ -51,12 +69,32 @@ export interface RaidComparisonData {
 }
 
 const AVERAGE_RAIDS_COUNT = 3;
+const FLOAT_TOLERANCE_RATIO = 1e-9;
 
 function calculateRate(value: number, total: number): number {
     if (total <= 0) {
         return 0.0;
     }
     return value / total;
+}
+
+export function calculateRaidLootSignificanceThreshold(baselineLootPerAttack: number): number {
+    return Math.abs(baselineLootPerAttack) * RAID_SIGNIFICANCE_THRESHOLDS.lootPerUsedAttackRelative;
+}
+
+export function classifyRaidMetricChange(
+    baselineValue: number,
+    currentValue: number,
+    higherIsBetter: boolean,
+    threshold: number,
+): RaidMetricChangeDirectionValue {
+    const delta = currentValue - baselineValue;
+    if (threshold <= 0 ? delta === 0 : Math.abs(delta) <= threshold * (1 + FLOAT_TOLERANCE_RATIO)) {
+        return RaidMetricChangeDirection.Unchanged;
+    }
+
+    const improved = higherIsBetter ? delta > 0 : delta < 0;
+    return improved ? RaidMetricChangeDirection.Improved : RaidMetricChangeDirection.Worsened;
 }
 
 function calculateTotalUsedAttacks(raid: RaidComparisonStats): number {
@@ -156,34 +194,44 @@ export function compareRaidWithHistoricalAverage(
     let worsenedMetrics = 0;
     let unchangedMetrics = 0;
 
-    const compareHigherIsBetter = (currentValue: number, historicalValue: number): void => {
-        if (currentValue > historicalValue) {
-            improvedMetrics += 1;
-        } else if (currentValue < historicalValue) {
-            worsenedMetrics += 1;
-        } else {
-            unchangedMetrics += 1;
+    const recordComparison = (
+        historicalValue: number,
+        currentValue: number,
+        higherIsBetter: boolean,
+        threshold: number,
+    ): void => {
+        switch (
+            classifyRaidMetricChange(historicalValue, currentValue, higherIsBetter, threshold)
+        ) {
+            case RaidMetricChangeDirection.Improved:
+                improvedMetrics += 1;
+                break;
+            case RaidMetricChangeDirection.Worsened:
+                worsenedMetrics += 1;
+                break;
+            case RaidMetricChangeDirection.Unchanged:
+                unchangedMetrics += 1;
+                break;
         }
     };
 
-    const compareLowerIsBetter = (currentValue: number, historicalValue: number): void => {
-        if (currentValue < historicalValue) {
-            improvedMetrics += 1;
-        } else if (currentValue > historicalValue) {
-            worsenedMetrics += 1;
-        } else {
-            unchangedMetrics += 1;
-        }
-    };
-
-    compareHigherIsBetter(currentLootPerUsedAttack, historicalAverages.averageLootPerUsedAttack);
-    compareHigherIsBetter(
-        currentParticipantsWithAllAttacksUsedRate,
-        historicalAverages.averageParticipantsWithAllAttacksUsedRate,
+    recordComparison(
+        historicalAverages.averageLootPerUsedAttack,
+        currentLootPerUsedAttack,
+        true,
+        calculateRaidLootSignificanceThreshold(historicalAverages.averageLootPerUsedAttack),
     );
-    compareLowerIsBetter(
-        currentParticipantsWithoutAttacksRate,
+    recordComparison(
+        historicalAverages.averageParticipantsWithAllAttacksUsedRate,
+        currentParticipantsWithAllAttacksUsedRate,
+        true,
+        RAID_SIGNIFICANCE_THRESHOLDS.participantsWithAllAttacksUsedRate,
+    );
+    recordComparison(
         historicalAverages.averageParticipantsWithoutAttacksRate,
+        currentParticipantsWithoutAttacksRate,
+        false,
+        RAID_SIGNIFICANCE_THRESHOLDS.participantsWithoutAttacksRate,
     );
 
     const totalMetrics = improvedMetrics + worsenedMetrics + unchangedMetrics;
@@ -204,6 +252,7 @@ export function compareRaidWithHistoricalAverage(
         improvedMetricsRate: calculateRate(improvedMetrics, totalMetrics),
         worsenedMetricsRate: calculateRate(worsenedMetrics, totalMetrics),
         unchangedMetricsRate: calculateRate(unchangedMetrics, totalMetrics),
+        isSmallSample: historicalAverages.raidsCount < MIN_RELIABLE_SAMPLE_SIZE,
     };
 }
 
